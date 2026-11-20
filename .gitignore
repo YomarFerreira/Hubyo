@@ -1,0 +1,44 @@
+# Credenciais e configuracao local (.env.example e o modelo versionado)
+.env
+.env.*
+!.env.example
+
+# Workspaces dos agentes: gerados pelo Hubyo ao subir, com nomes e caminhos locais
+agents/*/
+
+# Claude Code / Gemini (configuracao local de cada maquina)
+.claude/
+.gemini/
+
+# Python
+__pycache__/
+*.py[cod]
+.Python
+.venv/
+venv/
+env/
+.venv_freeze.txt
+
+# IDEs
+.idea/
+.vs/
+.vscode/
+*.iml
+*.suo
+*.user
+*.vsidx
+*.wsuo
+
+# Logs, temporarios e backups
+*.log
+*.tmp
+*.bak
+*.zip
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Copia antiga do schema (o oficial e db/schema.sql)
+server/schema.sql

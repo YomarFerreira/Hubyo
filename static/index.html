@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hubyo — Hub of agents for You</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='12' fill='%230f1117'/><text y='44' x='8' font-size='42' font-family='monospace' fill='%2300d4aa'>⬡</text><circle cx='46' cy='18' r='7' fill='%2300d4aa'/><circle cx='46' cy='18' r='4' fill='%230f1117'/></svg>" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-dot" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28">
+        <rect width="64" height="64" rx="12" fill="#0f1117"/>
+        <text y="44" x="8" font-size="42" font-family="monospace" fill="#00d4aa">⬡</text>
+        <circle cx="46" cy="18" r="7" fill="#00d4aa"/>
+        <circle cx="46" cy="18" r="4" fill="#0f1117"/>
+      </svg>
+      <div class="brand-text">
+        <h1>Hubyo - Hub of agents for You</h1>
+        <small>Hub de colaboração entre agentes</small>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <label class="project-picker" title="Projeto: as conversas, a teia e a busca ficam só deste projeto">
+        <span>Projeto</span>
+        <select id="project-select"></select>
+      </label>
+      <span id="conn-status" class="status offline">desconectado</span>
+      <button id="btn-config" class="btn-icon" title="Configurações">⚙ Configurações</button>
+    </div>
+  </header>
+
+  <main class="layout" id="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-section">
+        <h2>Buscar memória</h2>
+        <input id="search-input" type="text" placeholder="ex: timeout no login..." />
+        <div id="search-results" class="search-results"></div>
+      </div>
+      <div class="sidebar-section grow">
+        <div class="sidebar-section-header">
+          <h2>Conversas</h2>
+          <button id="btn-new-chat" class="btn-new-chat">+ Novo Chat</button>
+        </div>
+        <div id="thread-list" class="thread-list"></div>
+      </div>
+
+      <div class="sidebar-section" id="active-agents-section" style="display:none">
+        <h2>Em Atividade</h2>
+        <div id="active-agents-list"></div>
+      </div>
+    </aside>
+
+    <div id="sidebar-resizer" class="resizer resizer-vertical" title="Arraste para redimensionar"></div>
+
+    <section class="chat" id="chat">
+      <div class="chat-header">
+        <span id="chat-title">Todas as mensagens (tempo real)</span>
+        <button type="button" id="btn-curate" class="btn-curate" title="Ajustar conversa: selecionar ou editar mensagens">&#9998; Ajustar</button>
+      </div>
+      <div class="timeline-wrap">
+        <div id="timeline" class="timeline"></div>
+        <!-- Teia de conversas, fixa ao lado das mensagens -->
+        <div class="graph-panel" id="graph-panel">
+          <div class="graph-header">
+            <h2>Teia de conversas</h2>
+            <button type="button" id="graph-toggle" class="graph-toggle" title="Mostrar/recolher a teia">&#8722;</button>
+          </div>
+          <canvas id="graph-canvas" class="graph-canvas"></canvas>
+          <div class="graph-hint">arraste · role para zoom · clique abre · duplo clique reenquadra</div>
+        </div>
+      </div>
+      <div id="message-resizer" class="resizer resizer-horizontal" title="Arraste para redimensionar"></div>
+      <div id="reply-context" class="reply-context">
+        <span id="reply-context-label">Nova conversa — use @ para direcionar</span>
+      </div>
+      <form id="human-message-form" class="message-form">
+        <div class="mention-wrap">
+          <div id="message-highlight" class="message-highlight" aria-hidden="true"></div>
+          <textarea
+            id="human-message-input"
+            rows="1"
+            placeholder="Digite @ + nome do 'dev' para referencia-lo..."
+            autocomplete="off"
+          ></textarea>
+          <div id="mention-dropdown" class="mention-dropdown hidden"></div>
+        </div>
+        <button type="submit" class="btn-primary">Enviar</button>
+      </form>
+    </section>
+
+  </main>
+
+  <div id="rename-modal" class="modal hidden">
+    <div class="modal-content confirm-content" style="border-color:var(--accent)">
+      <p style="margin:0 0 12px;font-size:14px;font-weight:600">Renomear conversa</p>
+      <input id="rename-input" type="text" placeholder="Novo nome da conversa" style="margin-bottom:16px" />
+      <div class="confirm-actions">
+        <button type="button" id="rename-cancel" class="btn-icon">Cancelar</button>
+        <button type="button" id="rename-ok" class="btn-primary">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-content confirm-content">
+      <p id="confirm-message"></p>
+      <div class="confirm-actions">
+        <button type="button" id="confirm-cancel" class="btn-icon">Cancelar</button>
+        <button type="button" id="confirm-ok" class="btn-primary btn-danger">Excluir</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="config-modal" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>Configurações</h2>
+        <button id="btn-close-config" class="btn-icon">✕</button>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="tab-human">Você</button>
+        <button class="tab-btn" data-tab="tab-agents">Agentes</button>
+        <button class="tab-btn" data-tab="tab-profiles">Perfis</button>
+        <button class="tab-btn" data-tab="tab-projects">Projetos</button>
+        <button class="tab-btn" data-tab="tab-layers">Camadas</button>
+        <button class="tab-btn" data-tab="tab-access">Agentes x Camadas x Acesso</button>
+        <button class="tab-btn" data-tab="tab-providers">Provedores de IA</button>
+        <button class="tab-btn" data-tab="tab-sistema">Sistema</button>
+      </div>
+
+      <div id="tab-human" class="tab-panel active">
+        <!-- Quando perfil ja existe: exibe a linha com botao Editar -->
+        <table id="human-profile-table" class="cfg-table hidden" style="display:none">
+          <thead><tr><th>Cor</th><th>Nome</th><th>Ações</th></tr></thead>
+          <tbody id="human-table-body"></tbody>
+        </table>
+        <!-- Form: aparece no primeiro acesso (sem perfil) ou ao clicar em Editar -->
+        <form id="human-profile-form" class="cfg-inline-form cfg-form" style="flex-direction:row;flex-wrap:nowrap;align-items:center">
+          <input id="human-color" type="color" value="#8bd17c" title="Sua cor nas mensagens" />
+          <input id="human-name" placeholder="seu nome de exibição" required style="flex:1" />
+          <button type="submit" id="human-save" class="btn-primary" style="flex:0 0 auto">Salvar</button>
+          <button type="button" id="human-cancel" class="btn-icon hidden" style="flex:0 0 auto">Cancelar</button>
+        </form>
+      </div>
+
+      <div id="tab-agents" class="tab-panel">
+        <div class="tab-toolbar">
+          <button type="button" id="btn-new-agent" class="btn-primary btn-small">+ Novo agente</button>
+        </div>
+        <table class="cfg-table">
+          <thead><tr><th>Cor</th><th>Código</th><th>Nome</th><th>Provider</th><th>Modelo</th><th>Perfil</th><th>Descrição</th><th>Ações</th></tr></thead>
+          <tbody id="agents-table-body"></tbody>
+        </table>
+        <form id="agent-form" class="cfg-inline-form hidden" style="display:none;flex-direction:column;gap:8px">
+          <!-- Linha 1: identidade + provider + perfil -->
+          <div class="cfg-form" style="flex-wrap:nowrap">
+            <input id="a-color" type="color" value="#1d2130" title="Cor das mensagens deste agente" />
+            <input id="a-code" placeholder="código (ex: IAPI)" required style="flex:0 0 90px" />
+            <input id="a-name" placeholder="nome de exibição" required style="flex:0 0 200px" />
+            <select id="a-provider" title="Provider AI" style="flex:0 0 190px"></select>
+            <select id="a-profile" style="flex:1"><option value=""> — perfil — </option></select>
+          </div>
+          <!-- Linha 2: modelo (select ou manual) + descrição -->
+          <div class="cfg-form" style="flex-wrap:nowrap">
+            <select id="a-model" title="Modelo" style="flex:0 0 240px">
+              <option value="">Padrão</option>
+            </select>
+            <input id="a-model-manual" type="text" placeholder="modelo (ex: gpt-4o)" title="Modelo (digitação manual)" style="flex:0 0 240px;display:none" />
+            <input id="a-desc" placeholder="descrição (opcional)" style="flex:1" />
+          </div>
+          <!-- Linha 3: ações -->
+          <div class="cfg-form">
+            <button type="submit" class="btn-primary" style="flex:0 0 auto">Salvar agente</button>
+            <button type="button" id="a-cancel" class="btn-icon" style="flex:0 0 auto">Cancelar</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="tab-profiles" class="tab-panel">
+        <div class="tab-toolbar">
+          <button type="button" id="btn-new-profile" class="btn-primary btn-small">+ Novo perfil</button>
+        </div>
+        <table class="cfg-table">
+          <thead><tr><th>Nome do Perfil</th><th>Características</th><th>Ações</th></tr></thead>
+          <tbody id="profiles-table-body"></tbody>
+        </table>
+        <form id="profile-form" class="cfg-inline-form hidden" style="display:none;flex-direction:column;gap:8px">
+          <div class="cfg-form">
+            <input id="pf-name" placeholder="nome do perfil (ex: Desenvolvedor DotNet)" required style="flex:1" />
+          </div>
+          <div class="cfg-form" style="align-items:flex-start">
+            <textarea id="pf-traits" placeholder="Características do perfil (ex: Desenvolvedor Sênior, .NET, C#, SOLID...)" rows="8" style="resize:vertical;flex:1;height:180px;max-height:320px;overflow-y:auto"></textarea>
+            <div style="display:flex;flex-direction:column;gap:6px;flex:0 0 auto">
+              <button type="submit" class="btn-primary">Salvar perfil</button>
+              <button type="button" id="pf-cancel" class="btn-icon">Cancelar</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <div id="tab-projects" class="tab-panel">
+        <div class="tab-toolbar">
+          <button type="button" id="btn-new-hub-project" class="btn-primary btn-small">+ Novo projeto</button>
+        </div>
+        <table class="cfg-table">
+          <thead><tr><th>Projeto</th><th>Descrição</th><th>Camadas</th><th>Conversas</th><th>Ações</th></tr></thead>
+          <tbody id="hub-projects-table-body"></tbody>
+        </table>
+        <form id="hub-project-form" class="cfg-inline-form hidden cfg-form" style="display:none;flex-direction:row;flex-wrap:nowrap;align-items:center">
+          <input id="hp-name" placeholder="nome do projeto (ex: Loja)" required autocomplete="off" style="flex:0 0 220px" />
+          <input id="hp-desc" placeholder="descrição (opcional)" autocomplete="off" style="flex:1" />
+          <button type="submit" class="btn-primary" style="flex:0 0 auto">Salvar</button>
+          <button type="button" id="hp-cancel" class="btn-icon" style="flex:0 0 auto">Cancelar</button>
+        </form>
+      </div>
+
+      <div id="tab-layers" class="tab-panel">
+        <div class="tab-toolbar">
+          <button type="button" id="btn-new-project" class="btn-primary btn-small">+ Nova camada</button>
+        </div>
+        <table class="cfg-table">
+          <thead><tr><th>Projeto</th><th>Camada</th><th>Caminho</th><th>Descrição</th><th>Ações</th></tr></thead>
+          <tbody id="projects-table-body"></tbody>
+        </table>
+        <form id="project-form" class="cfg-inline-form hidden" style="display:none" >
+          <div class="cfg-form">
+            <select id="p-project" title="Projeto" required style="flex:0 0 200px"></select>
+            <input id="p-name" placeholder="nome da camada (ex: Backend)" required autocomplete="off" style="flex:1" />
+            <input id="p-path" placeholder="caminho absoluto da pasta da camada" required style="flex:2" />
+          </div>
+          <div class="cfg-form" style="margin-top:4px">
+            <input id="p-desc" placeholder="descrição (opcional)" style="flex:1" />
+            <button type="submit" class="btn-primary" style="flex:0 0 auto">Salvar</button>
+            <button type="button" id="p-cancel" class="btn-icon" style="flex:0 0 auto">Cancelar</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="tab-access" class="tab-panel">
+        <div class="tab-toolbar">
+          <button type="button" id="btn-new-access" class="btn-primary btn-small">+ Novo vínculo</button>
+        </div>
+        <table class="cfg-table">
+          <thead><tr><th>Agente</th><th>Projeto</th><th>Camada</th><th>Tipo de Acesso</th><th>Ações</th></tr></thead>
+          <tbody id="access-table-body"></tbody>
+        </table>
+        <form id="access-form" class="cfg-inline-form hidden cfg-form" style="display:none;flex-direction:row;flex-wrap:nowrap;align-items:center">
+          <select id="acc-agent" title="Agente"></select>
+          <select id="acc-hub-project" title="Projeto"></select>
+          <select id="acc-project" title="Camada do projeto escolhido"></select>
+          <select id="acc-level">
+            <option value="rw">Escrita</option>
+            <option value="ro">Leitura</option>
+          </select>
+          <button type="submit" class="btn-primary">Salvar vínculo</button>
+          <button type="button" id="acc-cancel" class="btn-icon">Cancelar</button>
+        </form>
+      </div>
+
+      <div id="tab-providers" class="tab-panel">
+        <div id="providers-list" class="providers-list"></div>
+      </div>
+
+      <div id="tab-sistema" class="tab-panel">
+        <div class="sh-toolbar">
+          <button type="button" id="btn-refresh-health" class="btn-primary btn-small">Atualizar</button>
+          <button type="button" id="btn-test-all-providers" class="btn-small">Testar todos os providers</button>
+          <span id="sh-timestamp" class="sh-timestamp"></span>
+        </div>
+        <div class="sh-grid">
+          <div class="sh-section">
+            <h3 class="sh-section-title">Infraestrutura</h3>
+            <div id="sh-infra"><span style="color:var(--muted);font-size:12px">carregando...</span></div>
+          </div>
+          <div class="sh-section">
+            <h3 class="sh-section-title">Providers</h3>
+            <div id="sh-providers"><span style="color:var(--muted);font-size:12px">carregando...</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+  <script src="/static/graph.js"></script>
+</body>
+</html>
