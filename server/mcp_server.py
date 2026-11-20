@@ -350,6 +350,9 @@ async def get_thread(thread_id: int, limit: int = 25) -> dict[str, Any]:
             item["para"] = to
         if m.get("msg_type") and m["msg_type"] != "note":
             item["tipo"] = m["msg_type"]
+        reply = _meta(m).get("reply_to")
+        if isinstance(reply, dict):
+            item["respondendo_a"] = {"id": reply.get("id"), "de": reply.get("de"), "trecho": reply.get("trecho")}
         out.append(item)
 
     return {

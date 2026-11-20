@@ -17,6 +17,7 @@ const state = {
   editingMsgDiv: null,     // div DOM correspondente
   curationMode: false,     // modo curação ativo
   curationSelected: new Set(), // message_ids selecionados para exclusão
+  replyTo: null,            // mensagem sendo respondida: {id, author, color, text}
   hubProjects: [],          // projetos do hub
   projectId: null,          // projeto escolhido no topo
   access: [],               // vinculos agente x camada
@@ -160,6 +161,13 @@ function renderMessage(msg) {
     : msg.target_agent_code
       ? `→ ${agentDisplayName(msg.target_agent_code)}`
       : "(broadcast)";
+  const replyTo = msg.metadata && msg.metadata.reply_to;
+  const quote = replyTo
+    ? `<div class="msg-quote" data-quote-id="${esc(replyTo.id)}" title="Ir para a mensagem">
+         <span class="msg-quote-author">${esc(replyTo.de || "")}</span>
+         <span class="msg-quote-text">${esc(replyTo.trecho || "")}</span>
+       </div>`
+    : "";
   div.innerHTML = `
     <div class="msg-head">
       <span class="sender" style="color:${esc(color)}">${esc(senderLabel(msg))}</span>
@@ -167,6 +175,7 @@ function renderMessage(msg) {
       <span class="target">${esc(target)}</span>
       ${hasDetail ? '<button type="button" class="detail-toggle">detalhes técnicos ▾</button>' : ""}
     </div>
+    ${quote}
     <div class="content"></div>
     ${hasDetail ? '<pre class="technical-detail hidden"></pre>' : ""}
     <div class="timestamp">${fmtTime(msg.created_at)} ${msg.thread_title ? "· " + esc(msg.thread_title) : ""}</div>
@@ -174,6 +183,16 @@ function renderMessage(msg) {
   _renderContent(div.querySelector(".content"), msg.content);
 
   if (hasDetail) _attachDetailToggle(div, msg.technical_detail);
+
+  if (msg.id) {
+    const reply = document.createElement("button");
+    reply.type = "button";
+    reply.className = "msg-reply-btn";
+    reply.title = "Responder esta mensagem";
+    reply.innerHTML = "&#8617; responder";
+    reply.onclick = () => startReply(msg, color);
+    div.querySelector(".timestamp")?.appendChild(reply);
+  }
 
   // Curação: checkbox de seleção e lápis de edição inline
   if (msg.id) {
@@ -196,6 +215,38 @@ function renderMessage(msg) {
 
   return div;
 }
+
+// --------------------------------------------------------------- responder --
+
+function startReply(msg, color) {
+  const text = String(msg.content || "").replace(/\s+/g, " ").trim();
+  state.replyTo = { id: msg.id, author: senderLabel(msg), color, text };
+  el("reply-quote-author").textContent = state.replyTo.author;
+  el("reply-quote-author").style.color = color;
+  el("reply-quote-text").textContent = text.length > 160 ? text.slice(0, 160) + "…" : text;
+  el("reply-quote").style.borderLeftColor = color;
+  el("reply-quote").classList.remove("hidden");
+  messageInput.focus();
+}
+
+function cancelReply() {
+  state.replyTo = null;
+  el("reply-quote").classList.add("hidden");
+}
+
+el("reply-quote-cancel").addEventListener("click", cancelReply);
+
+// Clique na citacao dentro de uma mensagem: rola ate a original e destaca.
+el("timeline").addEventListener("click", (e) => {
+  const q = e.target.closest(".msg-quote");
+  if (!q) return;
+  const target = document.querySelector(`.msg[data-msg-id="${q.dataset.quoteId}"]`);
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.remove("msg-flash");
+  void target.offsetWidth;
+  target.classList.add("msg-flash");
+});
 
 function _attachDetailToggle(msgDiv, technicalDetail) {
   const pre = msgDiv.querySelector(".technical-detail");
@@ -1031,6 +1082,7 @@ let _navSeq = 0;
 
 async function selectThread(threadId, title) {
   if (state.curationMode) _exitCurationMode();
+  cancelReply();
   const seq = ++_navSeq;
   state.activeThreadId = threadId;
   state.oldestMsgId = null;
@@ -1348,6 +1400,8 @@ el("human-message-form").addEventListener("submit", async (e) => {
   const body = { content };
   if (state.activeThreadId !== null) body.thread_id = state.activeThreadId;
   else if (state.projectId != null) body.project_id = state.projectId;
+  if (state.replyTo && state.activeThreadId !== null) body.reply_to_id = state.replyTo.id;
+  cancelReply();
   const res = await fetch("/api/human-message", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

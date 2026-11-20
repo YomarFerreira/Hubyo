@@ -1017,6 +1017,7 @@ class HumanMessageIn(BaseModel):
     thread_title: str | None = None
     thread_category: str = "Geral"
     project_id: int | None = None   # projeto de uma conversa nova
+    reply_to_id: int | None = None  # mensagem que esta sendo respondida
 
 
 async def _project_agents(
@@ -1069,15 +1070,38 @@ async def api_human_message(body: HumanMessageIn):
     recipients, route = routing.pick_recipients(
         content, agents, projects_by_code, history, _mentioned_agents,
     )
-    # Pedido direto (@ ou nome).
-    explicit = route in ("mention", "name")
+
+    # Resposta a uma mensagem: vai para o autor dela, a menos que o humano tenha
+    # marcado ou chamado alguem pelo nome.
+    reply_to = None
+    if body.reply_to_id is not None:
+        ref = await repo.get_message(pool, body.reply_to_id)
+        if ref and ref["thread_id"] == thread_id:
+            if ref["sender_type"] == "human":
+                author = ((await repo.get_human_profile(pool)) or {}).get("display_name") or "Humano"
+            else:
+                author = ref.get("sender_agent_name") or ref.get("sender_agent_code") or "?"
+            excerpt = " ".join((ref.get("content") or "").split())
+            reply_to = {
+                "id": ref["id"],
+                "de": author,
+                "agent_code": ref.get("sender_agent_code"),
+                "trecho": excerpt[:200] + ("..." if len(excerpt) > 200 else ""),
+            }
+            author_agent = next((a for a in agents if a["code"] == reply_to["agent_code"]), None)
+            if author_agent and route not in ("mention", "name"):
+                recipients, route = [author_agent], "reply"
+
+    # Pedido direto (@, nome ou resposta a uma mensagem).
+    explicit = route in ("mention", "name", "reply")
     print(f"[route] thread={thread_id} regra={route} → {[a['code'] for a in recipients]}", flush=True)
 
     # all_targets alimenta o "→ Nome" no cabecalho da mensagem.
     await repo.post_message(
         pool, thread_id=thread_id, sender_type="human", msg_type="note",
         content=content, notify_target=False,
-        metadata={"all_targets": [a["code"] for a in recipients], "route": route},
+        metadata={"all_targets": [a["code"] for a in recipients], "route": route,
+                  **({"reply_to": reply_to} if reply_to else {})},
     )
 
     async def _dispatch_trigger(delay: float, agent: dict, floor: dict | None = None) -> None:

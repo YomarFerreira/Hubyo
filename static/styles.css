@@ -427,7 +427,7 @@ body.resizing { user-select: none; }
   cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
 }
 .inline-settings-link:hover { opacity: 0.8; }
-.msg .timestamp { font-size: 10px; color: var(--muted); margin-top: 4px; }
+.msg .timestamp { font-size: 10px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; gap: 6px; }
 .msg .target { font-size: 11px; color: var(--muted); }
 
 .msg.from-human, .msg.from-agent { align-self: flex-start; }
@@ -1032,3 +1032,64 @@ details[open] .sh-diag-summary::before { content: "▾ "; }
   cursor: pointer;
 }
 .project-picker select:hover, .project-picker select:focus { border-color: var(--accent); outline: none; }
+
+/* ---- responder uma mensagem ---- */
+.msg-reply-btn {
+  margin-left: auto;
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 2px;
+  opacity: .25;                   /* sempre visivel, bem clarinho */
+  transition: opacity .15s;
+}
+.msg:hover .msg-reply-btn { opacity: .8; }
+.msg-reply-btn:hover { opacity: 1; color: var(--text); }
+
+.msg-quote {
+  border-left: 3px solid var(--border);
+  background: rgba(255, 255, 255, .04);
+  border-radius: 6px;
+  padding: 4px 8px;
+  margin: 2px 0 6px;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.msg-quote:hover { background: rgba(255, 255, 255, .07); }
+.msg-quote-author { font-weight: 600; color: var(--muted); }
+.msg-quote-text { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.reply-quote {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 20px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--panel-2);
+  font-size: 12px;
+}
+.reply-quote.hidden { display: none; }
+.reply-quote-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.reply-quote-author { font-weight: 600; }
+.reply-quote-text { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reply-quote-cancel {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
+.reply-quote-cancel:hover { color: var(--text); }
+
+@keyframes msg-flash {
+  0% { box-shadow: 0 0 0 2px var(--accent); }
+  100% { box-shadow: 0 0 0 2px transparent; }
+}
+.msg-flash { animation: msg-flash 1.6s ease-out; }
