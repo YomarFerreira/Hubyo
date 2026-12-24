@@ -228,7 +228,7 @@
     status("", false, STOP.status);
     refreshButtons();
     panel.scrollIntoView({ block: "nearest" });
-    status(info.migration, !!info.migration);
+    status("");
     if (info.team.length < 2) status("Precisa de outro agente no mesmo projeto.", false, CONTEXT.status);
   }
 

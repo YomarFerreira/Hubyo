@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import asyncpg
 
 from server import repository as repo
+from server.db import Database
 
 _SYSTEM = ("[execucao automatica]", "[hub]")
 
@@ -22,7 +22,7 @@ def _meta(m: dict) -> dict:
 
 
 async def read(
-    pool: asyncpg.Pool, thread_id: int, limit: int = 25, *, since: int = 0, skip: set[int] = frozenset(),
+    pool: Database, thread_id: int, limit: int = 25, *, since: int = 0, skip: set[int] = frozenset(),
 ) -> dict[str, Any]:
     """As ultimas `limit` mensagens, das mais antigas para as mais recentes. since: so as
     posteriores a este id; skip: ids a deixar de fora."""

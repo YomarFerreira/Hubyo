@@ -502,7 +502,7 @@ function appendMessage(msg) {
   const div = renderMessage(msg);
   timeline.appendChild(div);
   if (msg.sender_type === "human") _promoteLastHumanMsg(div, msg);
-  // new_message chega via NOTIFY (Postgres), typing_stop via broadcast direto (mais rapido);
+  // new_message vem da conferencia do banco, typing_stop via broadcast direto (mais rapido);
   // se chegarem fora de ordem, os pontinhos ficam por ultimo ate o typing_stop explicito.
   moveTypingIndicatorsToEnd(timeline, msg.thread_id);
   timeline.scrollTop = timeline.scrollHeight;

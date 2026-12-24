@@ -10,9 +10,9 @@ import time
 from datetime import datetime
 from typing import Any
 
-import asyncpg
 
 from server import autonomous_runner as runner
+from server.db import Database
 from server.providers import ProviderRegistry, TransportType
 
 OK, BUSY, NO = "ok", "busy", "no"
@@ -49,7 +49,7 @@ def classify(exc: Exception) -> str:
     return BUSY if slow or code == 429 or (isinstance(code, int) and code >= 500) else NO
 
 
-async def check_one(pool: asyncpg.Pool, provider: str, model: str) -> dict[str, Any]:
+async def check_one(pool: Database, provider: str, model: str) -> dict[str, Any]:
     started = time.monotonic()
     try:
         if _uses_api(provider):
@@ -74,7 +74,7 @@ async def check_one(pool: asyncpg.Pool, provider: str, model: str) -> dict[str, 
     return {"status": OK, "seconds": round(time.monotonic() - started, 1)}
 
 
-async def _check_all(pool: asyncpg.Pool, provider: str, models: list[str], state: dict[str, Any]) -> None:
+async def _check_all(pool: Database, provider: str, models: list[str], state: dict[str, Any]) -> None:
     gate = asyncio.Semaphore(CONCURRENCY)
 
     async def one(model: str) -> None:
@@ -89,7 +89,7 @@ async def _check_all(pool: asyncpg.Pool, provider: str, models: list[str], state
         state["at"] = datetime.now().strftime("%H:%M")
 
 
-def start(pool: asyncpg.Pool, provider: str, models: list[str]) -> dict[str, Any]:
+def start(pool: Database, provider: str, models: list[str]) -> dict[str, Any]:
     current = _state.get(provider)
     if current and current["running"]:
         return current

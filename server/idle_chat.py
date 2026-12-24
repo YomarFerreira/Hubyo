@@ -12,11 +12,11 @@ import random
 from datetime import date
 from typing import Any, Callable
 
-import asyncpg
 
 from server import autonomous_runner as runner
 from server import repository as repo
 from server import social
+from server.db import Database
 
 TICK_SECONDS = 60
 WAIT_RANGE_SECONDS = (4 * 60, 12 * 60)
@@ -35,24 +35,24 @@ _today: tuple[date, int] = (date.min, 0)
 _LAST_THREAD_SQL = """
     WITH visible AS (
         SELECT m.id, m.thread_id, m.sender_type, m.sender_agent_id, m.content, m.metadata, m.created_at
-        FROM agent_hub.messages m
-        WHERE NOT COALESCE((m.metadata->>'hidden_duplicate')::boolean, FALSE)
+        FROM messages m
+        WHERE NOT COALESCE(m.metadata->>'hidden_duplicate', FALSE)
           AND m.content NOT LIKE '[hub]%' AND m.content NOT LIKE '[execucao automatica]%'
     ), human AS (
         SELECT * FROM visible WHERE sender_type = 'human' ORDER BY id DESC LIMIT 1
     )
     SELECT t.id AS thread_id, t.title, t.category, t.status, t.hub_project_id,
            h.id AS human_id,
-           EXTRACT(EPOCH FROM now() - h.created_at)::float AS human_idle,
+           (julianday(now()) - julianday(h.created_at)) * 86400 AS human_idle,
            l.id AS last_id, a.code AS last_agent,
-           EXTRACT(EPOCH FROM now() - l.created_at)::float AS idle,
+           (julianday(now()) - julianday(l.created_at)) * 86400 AS idle,
            (SELECT COUNT(*) FROM visible v
              WHERE v.thread_id = t.id AND v.id > h.id AND v.metadata->>'social' = 'idle'
                AND v.metadata->>'agent_hop' IS NULL) AS openings
     FROM human h
-    JOIN agent_hub.threads t ON t.id = h.thread_id
-    JOIN LATERAL (SELECT * FROM visible v WHERE v.thread_id = t.id ORDER BY v.id DESC LIMIT 1) l ON TRUE
-    LEFT JOIN agent_hub.agents a ON a.id = l.sender_agent_id
+    JOIN threads t ON t.id = h.thread_id
+    JOIN visible l ON l.id = (SELECT max(v.id) FROM visible v WHERE v.thread_id = t.id)
+    LEFT JOIN agents a ON a.id = l.sender_agent_id
 """
 
 
@@ -118,7 +118,7 @@ def _register_attempt(row: dict[str, Any]) -> None:
     _today = (date.today(), _today[1] + 1 if _today[0] == date.today() else 1)
 
 
-async def _pick_agent(pool: asyncpg.Pool, row: dict[str, Any]) -> dict[str, Any] | None:
+async def _pick_agent(pool: Database, row: dict[str, Any]) -> dict[str, Any] | None:
     members = {m["code"] for m in await repo.project_members(pool, row["hub_project_id"])}
     free = [
         a for a in await repo.list_agents(pool)
@@ -130,7 +130,7 @@ async def _pick_agent(pool: asyncpg.Pool, row: dict[str, Any]) -> dict[str, Any]
     return random.choice(others or free) if free else None
 
 
-async def tick(pool: asyncpg.Pool, broadcast: runner.BroadcastFn) -> None:
+async def tick(pool: Database, broadcast: runner.BroadcastFn) -> None:
     if runner._active_sessions:
         return
     record = await pool.fetchrow(_LAST_THREAD_SQL)
@@ -147,7 +147,7 @@ async def tick(pool: asyncpg.Pool, broadcast: runner.BroadcastFn) -> None:
     await runner.start_idle_chat(pool, agent["id"], row["thread_id"], broadcast)
 
 
-async def loop(pool: asyncpg.Pool, broadcast: runner.BroadcastFn, someone_watching: Callable[[], bool]) -> None:
+async def loop(pool: Database, broadcast: runner.BroadcastFn, someone_watching: Callable[[], bool]) -> None:
     while True:
         await asyncio.sleep(TICK_SECONDS)
         try:

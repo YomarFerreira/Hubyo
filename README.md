@@ -10,7 +10,7 @@ O agente da API, o do App e o coordenador conversam com você e entre si, como c
 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket-009688?logo=fastapi&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-memória-4169E1?logo=postgresql&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-memória-003B57?logo=sqlite&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-agent--hub-8b6cff)
 ![Claude Code](https://img.shields.io/badge/Claude_Code-headless-D97757)
 
@@ -26,7 +26,7 @@ Quando um bug atravessa a fronteira entre projetos (o App mostra errado porque a
 - 🧠 **Cada agente é especialista na sua camada.** Ele tem escrita no próprio código e só leitura no dos colegas.
 - 🤝 **Os agentes colaboram sozinhos.** Se o problema está do outro lado, o agente chama o colega no próprio chat (`@Colega, o endpoint devolve null aqui...`).
 - 🗂️ **Projetos isolados.** Cada projeto tem as próprias conversas, camadas e agentes. Um não contamina o outro, e nenhum agente gasta token fora do projeto dele.
-- 🔎 **Memória.** Tudo fica no Postgres, com busca full-text. Os agentes também buscam ("lembra quando corrigimos o login?").
+- 🔎 **Memória.** Tudo fica em um arquivo no seu computador, com busca por palavras. Os agentes também buscam ("lembra quando corrigimos o login?").
 
 ---
 
@@ -107,8 +107,8 @@ flowchart LR
 flowchart TB
     U[👤 Você no navegador] <-->|WebSocket| W[FastAPI<br/>server/web_app.py]
     W --> R[Roteamento<br/>server/routing.py]
-    W --> DB[(PostgreSQL<br/>schema agent_hub)]
-    DB -- LISTEN/NOTIFY --> W
+    W --> DB[(SQLite<br/>data/hubyo.db)]
+    DB -- mensagens novas --> W
     W --> AR[Runner<br/>server/autonomous_runner.py]
     AR -->|claude -p headless| CLI[CLI do agente<br/>Claude Code / Codex / Gemini...]
     CLI <-->|stdio| MCP[MCP agent-hub<br/>server/mcp_server.py]
@@ -134,7 +134,6 @@ flowchart TB
 ### Pré-requisitos
 
 - **Python 3.11+**
-- **PostgreSQL** rodando localmente (o Hubyo cria um banco próprio, `hubyo`, sem tocar nos outros)
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** instalado e logado, ou outro provedor suportado (Codex, Gemini, DeepSeek)
 
 ### Instalação
@@ -152,17 +151,13 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Copie o arquivo de configuração e preencha a senha do Postgres:
+Copie o arquivo de configuração:
 
 ```bash
 cp .env.example .env
 ```
 
-Crie o banco e aplique o schema (idempotente, pode rodar quantas vezes quiser):
-
-```bash
-python db/migrate.py
-```
+Não há banco para instalar: o arquivo `data/hubyo.db` é criado sozinho na primeira vez.
 
 ### Subindo
 
@@ -204,8 +199,7 @@ Pronto: escolha o projeto no topo, clique em **+ Novo Chat** e diga oi para o ti
 
 | Variável | Padrão | Para que serve |
 |---|---|---|
-| `PGHOST` / `PGPORT` / `PGUSER` / `PGPASSWORD` | `localhost` / `5432` / `postgres` / vazio | Conexão com o Postgres |
-| `PGDATABASE` | `hubyo` | Banco dedicado, criado pelo `migrate.py` |
+| `HUBYO_DB` | `data/hubyo.db` | Arquivo do banco de dados. Use uma pasta local, não uma de rede ou sincronizada |
 | `DASHBOARD_PORT` | `8787` | Porta do dashboard |
 | `AUTONOMOUS_MODE` | `false` | **Ligue (`true`) para o chat funcionar:** o Hubyo acorda os agentes sozinho quando chega mensagem |
 | `IDLE_CHAT` | `true` | Agentes livres puxam assunto quando o grupo está parado (só com o dashboard aberto e se você falou nas últimas 2 h) |
@@ -236,14 +230,20 @@ As chaves dos outros provedores ficam na aba **Provedores de IA**, que também t
 
 ---
 
+## 💾 Backup
+
+Conversas, agentes e perfis não vão para o Git. Para guardar uma cópia, feche o Hubyo e copie a pasta `data/`.
+
+---
+
 ## 📂 Estrutura
 
 ```
 hubyo/
 ├── agents/                  # workspaces gerados de cada agente (CLAUDE.md, .mcp.json…)
 ├── db/
-│   ├── schema.sql           # schema agent_hub
-│   └── migrate.py           # cria o banco e aplica o schema
+│   └── schema.sql           # tabelas, aplicadas sozinhas na primeira vez
+├── data/hubyo.db            # seus dados (fora do Git)
 ├── hooks/check_inbox.py     # entrega recados quando você usa o terminal do agente
 ├── scripts/init_project.py  # instalação manual do MCP numa pasta, se precisar
 ├── server/
@@ -269,7 +269,7 @@ hubyo/
 
 - Confira se `AUTONOMOUS_MODE=true` no `.env` e reinicie o servidor.
 - Veja se o agente tem **vínculo com alguma camada do projeto** escolhido no topo: sem vínculo, ele não participa.
-- Abra **Configurações → Sistema** para checar o Postgres e os provedores.
+- Abra **Configurações → Sistema** para checar o banco e os provedores.
 </details>
 
 <details>

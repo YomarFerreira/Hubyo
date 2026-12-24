@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Hook 'UserPromptSubmit' do Claude Code: a cada mensagem que o humano digita neste
-terminal, checa (sincrono, rapido, via psycopg) se ha mensagens pendentes de outro agente
+terminal, checa (sincrono e rapido) se ha mensagens pendentes de outro agente
 enderecadas a este, e injeta como contexto adicional antes do agente responder.
 
 Registrado em .claude/settings.json de cada projeto (ver scripts/init_project.py).
@@ -55,34 +55,27 @@ def main() -> None:
         from server.db import sync_connection
 
         with sync_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT m.id, m.thread_id, m.msg_type, m.content, m.created_at,
-                           sa.code AS sender_agent_code, t.title AS thread_title
-                    FROM agent_hub.messages m
-                    JOIN agent_hub.threads t ON t.id = m.thread_id
-                    LEFT JOIN agent_hub.agents sa ON sa.id = m.sender_agent_id
-                    JOIN agent_hub.agents ta ON ta.id = m.target_agent_id
-                    WHERE ta.code = %s AND m.notify_target = TRUE AND m.delivered_at IS NULL
-                    ORDER BY m.created_at
-                    """,
-                    (agent_code,),
-                )
-                columns = [c.name for c in cur.description]
-                rows = [dict(zip(columns, row)) for row in cur.fetchall()]
-
-                if not rows:
-                    return
-
-                ids = [r["id"] for r in rows]
-                cur.execute(
-                    "UPDATE agent_hub.messages SET delivered_at = now() WHERE id = ANY(%s::bigint[])",
-                    (ids,),
-                )
-
-        for r in rows:
-            r["created_at"] = str(r["created_at"])
+            cur = conn.execute(
+                """
+                SELECT m.id, m.thread_id, m.msg_type, m.content, m.created_at,
+                       sa.code AS sender_agent_code, t.title AS thread_title
+                FROM messages m
+                JOIN threads t ON t.id = m.thread_id
+                LEFT JOIN agents sa ON sa.id = m.sender_agent_id
+                JOIN agents ta ON ta.id = m.target_agent_id
+                WHERE ta.code = ? AND m.notify_target = TRUE AND m.delivered_at IS NULL
+                ORDER BY m.id
+                """,
+                (agent_code,),
+            )
+            columns = [c[0] for c in cur.description]
+            rows = [dict(zip(columns, row)) for row in cur.fetchall()]
+            if not rows:
+                return
+            conn.execute(
+                "UPDATE messages SET delivered_at = now() WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps([r["id"] for r in rows]),),
+            )
 
         print(json.dumps({
             "hookSpecificOutput": {

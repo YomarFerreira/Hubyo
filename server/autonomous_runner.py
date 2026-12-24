@@ -16,11 +16,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import asyncpg
 
 from server import activity
 from server import cli_events
@@ -29,6 +28,7 @@ from server import live_agents
 from server import project_scaffold as scaffold
 from server import repository as repo
 from server import social as social_life
+from server.db import Database
 from server.providers import ProviderRegistry
 from server.providers.base import CLITransport, RESTAdapter
 
@@ -85,7 +85,7 @@ def can_idle_chat(provider: str | None, transport: str | None) -> bool:
     return (provider or "anthropic") == "anthropic" and transport in (None, "", "cli")
 
 
-async def start_idle_chat(pool: asyncpg.Pool, agent_id: int, thread_id: int, broadcast: BroadcastFn) -> None:
+async def start_idle_chat(pool: Database, agent_id: int, thread_id: int, broadcast: BroadcastFn) -> None:
     """Da a um agente livre a chance de puxar assunto. Nao grava mensagem de disparo."""
     await _maybe_dispatch(pool, {
         "thread_id": thread_id, "target_agent_id": agent_id, "notify_target": True,
@@ -111,8 +111,8 @@ def _ts() -> str:
     return datetime.now().strftime("%d/%m %H:%M:%S")
 
 
-async def handle_notification(pool: asyncpg.Pool, message: dict[str, Any], broadcast: BroadcastFn) -> None:
-    """Chamado a cada INSERT em messages (via LISTEN/NOTIFY). Decide se deve acordar
+async def handle_notification(pool: Database, message: dict[str, Any], broadcast: BroadcastFn) -> None:
+    """Chamado a cada INSERT em messages (ver _watch_messages em web_app). Decide se deve acordar
     automaticamente o agente destinatario; nunca levanta excecao para nao derrubar o
     listener do dashboard."""
     try:
@@ -135,7 +135,7 @@ async def handle_notification(pool: asyncpg.Pool, message: dict[str, Any], broad
 
 
 
-async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast: BroadcastFn) -> None:
+async def _maybe_dispatch(pool: Database, message: dict[str, Any], broadcast: BroadcastFn) -> None:
     # notify_target=True + target_agent_id ja e o proprio contrato de "isso precisa
     # chegar a alguem" (post_message exige os dois juntos - ver repository.post_message).
     if not message.get("notify_target") or not message.get("target_agent_id"):
@@ -179,7 +179,7 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
     thread = await pool.fetchrow(
         """SELECT t.status, t.title, t.category, t.hub_project_id, hp.name AS hub_project_name
            FROM threads t LEFT JOIN hub_projects hp ON hp.id = t.hub_project_id
-           WHERE t.id = $1""",
+           WHERE t.id = ?1""",
         thread_id,
     )
     if thread is None:
@@ -190,11 +190,11 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
     # Thread fechada: reabre automaticamente. Fechamento manual ou por "resolved" nao
     # deve impedir que um agente receba uma mensagem explicita endereçada a ele.
     if thread["status"] == "closed":
-        await pool.execute("UPDATE threads SET status = 'open' WHERE id = $1", thread_id)
+        await pool.execute("UPDATE threads SET status = 'open' WHERE id = ?1", thread_id)
         print(f"[{_ts()}] [dispatch] thread={thread_id}: reaberta para entrega de mensagem", flush=True)
 
     target_code = await pool.fetchval(
-        "SELECT code FROM agents WHERE id = $1", target_agent_id
+        "SELECT code FROM agents WHERE id = ?1", target_agent_id
     )
     if not target_code:
         print(f"[{_ts()}] [dispatch] target_agent_id={target_agent_id}: agente nao encontrado", flush=True)
@@ -247,7 +247,7 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
             return
 
     agent_row = await pool.fetchrow(
-        "SELECT * FROM agents WHERE id = $1", target_agent_id
+        "SELECT * FROM agents WHERE id = ?1", target_agent_id
     )
     agent_model     = agent_row["model"]     if agent_row else None
     agent_provider  = agent_row["provider"]  if agent_row else "anthropic"
@@ -264,7 +264,7 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
     # (configurado em Provedores de IA → CLI Path). Hierarquia: agente > provider > PATH do sistema.
     if not agent_cli_path:
         prov_row = await pool.fetchrow(
-            "SELECT cli_path FROM provider_configs WHERE provider = $1", agent_provider
+            "SELECT cli_path FROM provider_configs WHERE provider = ?1", agent_provider
         )
         if prov_row and prov_row["cli_path"]:
             agent_cli_path = prov_row["cli_path"]
@@ -287,11 +287,11 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
     try:
         acquired = await pool.fetchrow(
             """
-            INSERT INTO agent_hub.dispatch_locks (agent_id, thread_id, locked_at)
-            VALUES ($1, $2, now())
+            INSERT INTO dispatch_locks (agent_id, thread_id, locked_at)
+            VALUES (?1, ?2, now())
             ON CONFLICT (agent_id, thread_id) DO UPDATE
               SET locked_at = EXCLUDED.locked_at
-              WHERE agent_hub.dispatch_locks.locked_at < now() - interval '5 minutes'
+              WHERE dispatch_locks.locked_at < ago(300)
             RETURNING agent_id
             """,
             target_agent_id, thread_id,
@@ -456,7 +456,7 @@ def parse_score(answer: str | None) -> int | None:
 
 
 async def ask_agent(
-    pool: asyncpg.Pool, agent: dict[str, Any], prompt: str, *,
+    pool: Database, agent: dict[str, Any], prompt: str, *,
     with_profile: bool = False, timeout: float = 45,
 ) -> str:
     """Pergunta curta ao modelo do agente, fora do chat. O prompt ja deve vir com shell_safe.
@@ -473,7 +473,7 @@ async def ask_agent(
         return await asyncio.wait_for(asyncio.to_thread(
             adapter.execute, prompt, agent.get("model"), int(timeout)), timeout)
     cli_path = agent.get("cli_path") or await pool.fetchval(
-        "SELECT cli_path FROM provider_configs WHERE provider = $1", provider)
+        "SELECT cli_path FROM provider_configs WHERE provider = ?1", provider)
     # Em thread: pode consultar a lista de modelos do provedor.
     transport = await asyncio.to_thread(adapter.build_transport, prompt, agent.get("model"), cli_path)
     if adapter.uses_claude_code:
@@ -484,7 +484,7 @@ async def ask_agent(
     return _extract_summary(out, err, stream_json=transport.stream_json)
 
 
-async def stop_score(pool: asyncpg.Pool, agent: dict[str, Any], content: str) -> int | None:
+async def stop_score(pool: Database, agent: dict[str, Any], content: str) -> int | None:
     """Nota de 0 a 100: o quanto quem escreveu quer que o agente pare. None em caso de erro."""
     try:
         return parse_score(await ask_agent(
@@ -567,12 +567,12 @@ def distributor_problem(exc: Exception | None, answer: str = "") -> str:
     return found[-1][:200] if found else "a resposta não veio no formato esperado"
 
 
-async def test_provider_answer(pool: asyncpg.Pool, provider: str) -> dict[str, Any]:
+async def test_provider_answer(pool: Database, provider: str) -> dict[str, Any]:
     """O provedor responde de verdade? (Ter login ou chave valida nao garante isso.)"""
     return await test_distributor(pool, _quick_judge(provider))
 
 
-async def test_distributor(pool: asyncpg.Pool, judge: dict[str, Any]) -> dict[str, Any]:
+async def test_distributor(pool: Database, judge: dict[str, Any]) -> dict[str, Any]:
     """Faz a pergunta real, com uma mensagem de exemplo, a `judge`."""
     started, answer, error = time.monotonic(), "", None
     try:
@@ -586,7 +586,7 @@ async def test_distributor(pool: asyncpg.Pool, judge: dict[str, Any]) -> dict[st
 
 
 async def speaks_to_everyone(
-    pool: asyncpg.Pool, agent: dict[str, Any], content: str, history: list[tuple[str, str]],
+    pool: Database, agent: dict[str, Any], content: str, history: list[tuple[str, str]],
 ) -> bool:
     """O humano falou com o grupo todo, e nao so com quem resolve o assunto? Pergunta ao
     distribuidor; se ele falhar, ao modelo de `agent`. Se os dois falharem, nao."""
@@ -606,7 +606,7 @@ async def speaks_to_everyone(
     return False
 
 
-async def asks_to_stop(pool: asyncpg.Pool, agent: dict[str, Any], content: str) -> bool:
+async def asks_to_stop(pool: Database, agent: dict[str, Any], content: str) -> bool:
     """Quem esta trabalhando le a mensagem nova e julga se deve parar, conforme a forca
     configurada para ele. Em erro, segue trabalhando (o botao de parar continua disponivel)."""
     score = await stop_score(pool, agent, content)
@@ -930,7 +930,7 @@ def _strip_codex_banner(text: str) -> str:
 
 
 async def _post_funny_prebuilt(
-    pool: asyncpg.Pool, broadcast: BroadcastFn,
+    pool: Database, broadcast: BroadcastFn,
     agent_code: str, thread_id: int,
     content: str, technical_detail: str | None = None,
 ) -> None:
@@ -1176,7 +1176,7 @@ def _parse_429_retry_delay(exc: urllib.error.HTTPError, body_full: str) -> int |
 
 
 async def _run_rest_adapter(
-    pool: asyncpg.Pool,
+    pool: Database,
     agent_code: str,
     thread_id: int,
     broadcast: BroadcastFn,
@@ -1284,7 +1284,7 @@ async def _run_rest_adapter(
 
 
 async def _guarded_dispatch(
-    pool: asyncpg.Pool, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
+    pool: Database, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
     broadcast: BroadcastFn,
     **kwargs,
 ) -> None:
@@ -1294,7 +1294,7 @@ async def _guarded_dispatch(
 
 
 async def _dispatch(
-    pool: asyncpg.Pool, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
+    pool: Database, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
     broadcast: BroadcastFn,
     *,
     has_coding_phase: bool = True,
@@ -1439,7 +1439,7 @@ async def _dispatch(
         _stopped.discard(session_key)
         try:
             await pool.execute(
-                "DELETE FROM agent_hub.dispatch_locks WHERE agent_id = $1 AND thread_id = $2",
+                "DELETE FROM dispatch_locks WHERE agent_id = ?1 AND thread_id = ?2",
                 agent_id, thread_id,
             )
         except Exception as unlock_exc:
@@ -1678,7 +1678,7 @@ def _run_streaming(
 
 
 async def _run_live(
-    pool: asyncpg.Pool, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
+    pool: Database, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
     broadcast: BroadcastFn, *, transport: CLITransport, words: Callable[[str, bool], str],
     turn_info: dict[str, str], stats: dict[str, Any], timeout: int = RUN_TIMEOUT_SECONDS,
 ) -> tuple[bytes, bytes]:
@@ -1701,18 +1701,18 @@ async def _run_live(
         keep = finished = False
         try:
             newest = await pool.fetchval(
-                "SELECT coalesce(max(id), 0) FROM messages WHERE thread_id = $1", thread_id)
+                "SELECT coalesce(max(id), 0) FROM messages WHERE thread_id = ?1", thread_id)
             talk = await conversation.read(pool, thread_id, since=agent.seen, skip=agent.own)
             await pool.execute(
-                "UPDATE messages SET delivered_at = now() WHERE thread_id = $1 AND target_agent_id = $2 "
-                "AND delivered_at IS NULL AND id <= $3", thread_id, agent_id, newest)
+                "UPDATE messages SET delivered_at = now() WHERE thread_id = ?1 AND target_agent_id = ?2 "
+                "AND delivered_at IS NULL AND id <= ?3", thread_id, agent_id, newest)
             text = words(json.dumps(talk["mensagens"], ensure_ascii=False, default=str), warm)
             if key in _stopped:
                 return b"", b""
             finished = await asyncio.to_thread(agent.turn, text, turn_info, handler.feed, timeout)
             agent.seen = newest
             agent.own = {r["id"] for r in await pool.fetch(
-                "SELECT id FROM messages WHERE thread_id = $1 AND sender_agent_id = $2 AND id > $3",
+                "SELECT id FROM messages WHERE thread_id = ?1 AND sender_agent_id = ?2 AND id > ?3",
                 thread_id, agent_id, newest)}
             keep = (finished and key not in _stopped and finished_well_or_silent(handler.output())
                     and not started_without_hub(handler.output()))
@@ -1732,7 +1732,7 @@ async def _run_live(
 
 
 async def _save_metrics(
-    pool: asyncpg.Pool, agent_id: int, thread_id: int, provider: str, model: str | None,
+    pool: Database, agent_id: int, thread_id: int, provider: str, model: str | None,
     started: datetime, asked_at: datetime | None, stats: dict[str, Any],
 ) -> None:
     """Tempo de cada etapa, para acompanhar o desempenho (Configuracoes > Sistema)."""
@@ -1741,12 +1741,12 @@ async def _save_metrics(
         return
     try:
         await pool.execute(
-            """INSERT INTO agent_hub.run_metrics
+            """INSERT INTO run_metrics
                  (agent_id, thread_id, provider, model, warm, reply_s, ready_s, post_s, tools_s, tool_calls, total_s)
-               SELECT $1, $2, $3, $4, $5,
-                 (SELECT extract(epoch FROM min(created_at) - $6::timestamptz) FROM messages
-                   WHERE sender_agent_id = $1 AND thread_id = $2 AND created_at >= $7),
-                 $8, $9, $10, $11, $12""",
+               SELECT ?1, ?2, ?3, ?4, ?5,
+                 (SELECT (julianday(min(created_at)) - julianday(?6)) * 86400 FROM messages
+                   WHERE sender_agent_id = ?1 AND thread_id = ?2 AND created_at >= ?7),
+                 ?8, ?9, ?10, ?11, ?12""",
             agent_id, thread_id, provider, model, bool(stats.get("warm")), asked_at or started, started,
             clock.ready_s, clock.post_s, clock.tools_s, clock.tool_calls, stats["total_s"],
         )
@@ -1762,7 +1762,7 @@ def _event_type(line: str) -> str:
 
 
 async def _run_headless(
-    pool: asyncpg.Pool, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
+    pool: Database, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
     broadcast: BroadcastFn,
     *,
     prompt: str,
@@ -1783,7 +1783,7 @@ async def _run_headless(
     session_key = f"{agent_code}:{thread_id}"
     if session_key in _stopped:
         return
-    start_ts = await pool.fetchval("SELECT now()")
+    start_ts = datetime.now(timezone.utc)
     loop = asyncio.get_running_loop()
 
     try:
@@ -1827,8 +1827,8 @@ async def _run_headless(
         all_output = summary + "\n" + stderr_text + "\n" + stdout.decode("utf-8", errors="replace")
     # Se o agente ja respondeu nesta execucao, nao ha erro a reportar.
     already_posted = await pool.fetchval(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE sender_agent_id = $1 AND created_at > $2 "
-        "AND thread_id = $3 AND content NOT LIKE '[execucao automatica]%')",
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE sender_agent_id = ?1 AND created_at > ?2 "
+        "AND thread_id = ?3 AND content NOT LIKE '[execucao automatica]%')",
         agent_id, start_ts, thread_id,
     )
     if already_posted:
@@ -1902,7 +1902,7 @@ async def _run_headless(
 
     # Busca as mensagens que o agente postou durante esta execucao (via post_message MCP).
     agent_messages = await pool.fetch(
-        "SELECT id FROM messages WHERE sender_agent_id = $1 AND created_at > $2 AND thread_id = $3",
+        "SELECT id FROM messages WHERE sender_agent_id = ?1 AND created_at > ?2 AND thread_id = ?3",
         agent_id, start_ts, thread_id,
     )
 
@@ -1932,8 +1932,8 @@ async def _run_headless(
         if tech_log:
             ids = [r["id"] for r in agent_messages]
             updated = await pool.fetch(
-                """UPDATE messages SET technical_detail = $1
-                   WHERE id = ANY($2::bigint[]) AND technical_detail IS NULL
+                """UPDATE messages SET technical_detail = ?1
+                   WHERE id IN (SELECT value FROM json_each(?2)) AND technical_detail IS NULL
                    RETURNING id""",
                 tech_log, ids,
             )
@@ -1946,7 +1946,7 @@ async def _run_headless(
         if _detect_max_tokens(stdout):
             last_id = agent_messages[-1]["id"]
             await pool.execute(
-                "UPDATE agent_hub.messages SET content = content || $1 WHERE id = $2",
+                "UPDATE messages SET content = content || ?1 WHERE id = ?2",
                 "\n\n⚠️ [mensagem pode estar incompleta — limite de tokens atingido. Peça para continuar.]",
                 last_id,
             )
@@ -1955,7 +1955,7 @@ async def _run_headless(
                 "id": last_id,
                 "thread_id": thread_id,
                 "content": (await pool.fetchval(
-                    "SELECT content FROM agent_hub.messages WHERE id = $1", last_id
+                    "SELECT content FROM messages WHERE id = ?1", last_id
                 )),
             })
 
@@ -2084,7 +2084,7 @@ def get_dispatcher_status() -> dict:
     return {"active": active, "max": MAX_CONCURRENT_DISPATCHES, "waiting": waiting}
 
 
-async def _log_note(pool: asyncpg.Pool, agent_code: str, thread_id: int, text: str) -> None:
+async def _log_note(pool: Database, agent_code: str, thread_id: int, text: str) -> None:
     """Log interno de auditoria (prefixo "[execucao automatica]", oculto no dashboard)."""
     await repo.post_message(
         pool, thread_id=thread_id, sender_type="agent", sender_agent_code=agent_code,

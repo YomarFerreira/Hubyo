@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Banco de dados local (conversas, agentes, perfis)
+data/
+
 # Workspaces dos agentes: gerados pelo Hubyo ao subir, com nomes e caminhos locais
 agents/*/
 
@@ -39,6 +42,3 @@ env/
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# Copia antiga do schema (o oficial e db/schema.sql)
-server/schema.sql

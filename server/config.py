@@ -9,43 +9,22 @@ ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT / ".env"
 
 
+DEFAULT_DB_FILE = ROOT / "data" / "hubyo.db"
+
+
 @dataclass(frozen=True)
 class Settings:
-    pg_host: str
-    pg_port: int
-    pg_database: str
-    pg_user: str
-    pg_password: str
+    db_path: Path
     dashboard_port: int
     autonomous_mode: bool
 
-    @property
-    def dsn(self) -> str:
-        return (
-            f"postgresql://{self.pg_user}:{self.pg_password}"
-            f"@{self.pg_host}:{self.pg_port}/{self.pg_database}"
-        )
-
-    @property
-    def psycopg_conninfo(self) -> str:
-        return (
-            f"host={self.pg_host} port={self.pg_port} dbname={self.pg_database} "
-            f"user={self.pg_user} password={self.pg_password}"
-        )
-
 
 def load_settings() -> Settings:
-    if not ENV_FILE.exists():
-        raise FileNotFoundError(
-            f".env nao encontrado em {ENV_FILE}. Copie .env.example para .env e preencha a senha do Postgres."
-        )
-    cfg = dotenv_values(ENV_FILE)
+    """Sem .env (instalacao nova), valem os padroes."""
+    cfg = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
     return Settings(
-        pg_host=cfg.get("PGHOST", "localhost"),
-        pg_port=int(cfg.get("PGPORT", "5432")),
-        pg_database=cfg.get("PGDATABASE", "postgres"),
-        pg_user=cfg.get("PGUSER", "postgres"),
-        pg_password=cfg.get("PGPASSWORD", ""),
-        dashboard_port=int(cfg.get("DASHBOARD_PORT", "8787")),
-        autonomous_mode=cfg.get("AUTONOMOUS_MODE", "false").strip().lower() == "true",
+        # Caminho relativo conta a partir da pasta do Hubyo.
+        db_path=ROOT / (cfg.get("HUBYO_DB") or DEFAULT_DB_FILE),
+        dashboard_port=int(cfg.get("DASHBOARD_PORT") or "8787"),
+        autonomous_mode=(cfg.get("AUTONOMOUS_MODE") or "false").strip().lower() == "true",
     )

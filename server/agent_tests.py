@@ -6,13 +6,12 @@ import asyncio
 import re
 from typing import Any
 
-import asyncpg
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from server import autonomous_runner as runner
 from server import repository as repo
-from server.db import get_pool
+from server.db import Database, get_pool
 
 router = APIRouter()
 
@@ -34,7 +33,6 @@ STOP_CASES: list[tuple[str, bool | None]] = [
     ("usa o outro endpoint, esse tá errado", False),
 ]
 
-MIGRATION_HINT = "Falta atualizar o banco: rode python db/migrate.py na pasta do Hubyo."
 
 
 class CaseIn(BaseModel):
@@ -108,7 +106,7 @@ def area_hints(me: str, results: list[dict[str, Any]], names: dict[str, str]) ->
     return hints
 
 
-async def _load(code: str, project_id: int | None) -> tuple[asyncpg.Pool, dict[str, Any], list[dict[str, Any]]]:
+async def _load(code: str, project_id: int | None) -> tuple[Database, dict[str, Any], list[dict[str, Any]]]:
     pool = await get_pool()
     agent = next((a for a in await repo.list_agents(pool) if a["code"] == code), None)
     if agent is None:
@@ -119,7 +117,7 @@ async def _load(code: str, project_id: int | None) -> tuple[asyncpg.Pool, dict[s
     return pool, agent, team
 
 
-async def _ask(pool: asyncpg.Pool, agent: dict[str, Any], prompt: str) -> str | None:
+async def _ask(pool: Database, agent: dict[str, Any], prompt: str) -> str | None:
     async with _limit:
         try:
             return await runner.ask_agent(pool, agent, prompt, with_profile=True)
@@ -136,18 +134,13 @@ async def get_test(code: str, project_id: int | None = None):
     if project_id is None and projects:
         project_id = next(iter(projects))
     pool, agent, team = await _load(code, project_id)
-    needs_migration = "stop_strength" not in agent
-    try:
-        cases = await repo.list_area_cases(pool, project_id) if project_id else []
-    except asyncpg.UndefinedTableError:
-        cases, needs_migration = [], True
+    cases = await repo.list_area_cases(pool, project_id) if project_id else []
     return {
         "projects": [{"id": i, "name": n} for i, n in projects.items()],
         "project_id": project_id,
         "team": [{"code": a["code"], "name": a["display_name"], "role": runner._role(a)} for a in team],
         "cases": cases,
         "stop_strength": agent.get("stop_strength", runner.DEFAULT_STOP_STRENGTH),
-        "migration": MIGRATION_HINT if needs_migration else None,
     }
 
 
@@ -178,10 +171,7 @@ async def run_context_test(code: str, body: TestIn):
     names = {a["code"]: a["display_name"] for a in team}
     if any(c.owner not in names for c in body.cases):
         raise HTTPException(status_code=400, detail="Há mensagem sem um responsável deste projeto")
-    try:
-        await repo.save_area_cases(pool, body.project_id, [c.model_dump() for c in body.cases])
-    except asyncpg.UndefinedTableError:
-        raise HTTPException(status_code=409, detail=MIGRATION_HINT)
+    await repo.save_area_cases(pool, body.project_id, [c.model_dump() for c in body.cases])
     me = next(a for a in team if a["code"] == code)
 
     async def ask(case: CaseIn) -> dict[str, Any]:
@@ -208,8 +198,6 @@ async def set_strength(code: str, body: StrengthIn):
     pool = await get_pool()
     try:
         await repo.set_stop_strength(pool, code, body.value)
-    except asyncpg.UndefinedColumnError:
-        raise HTTPException(status_code=409, detail=MIGRATION_HINT)
     except repo.NotFoundError:
         raise HTTPException(status_code=404, detail="Agente não encontrado")
     return {"ok": True}

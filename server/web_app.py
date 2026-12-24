@@ -1,5 +1,4 @@
-"""Dashboard web: API REST de configuracao e WebSocket com as mensagens em tempo real
-(LISTEN/NOTIFY do Postgres)."""
+"""Dashboard web: API REST de configuracao e WebSocket com as mensagens em tempo real."""
 from __future__ import annotations
 
 import asyncio
@@ -11,13 +10,13 @@ import random
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import asyncpg
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse
@@ -36,7 +35,7 @@ from server import repository as repo
 from server import routing
 from server import social
 from server.config import ENV_FILE, load_settings
-from server.db import close_pool, get_pool
+from server.db import Database, close_pool, get_pool
 from server.providers import CLIAdapter, ProviderRegistry
 from server.providers.base import default_model, default_model_env
 from server.providers.claude_cli import read_claude_oauth_token
@@ -44,7 +43,8 @@ from server.providers.claude_cli import read_claude_oauth_token
 # Carrega o .env em os.environ antes de qualquer leitura das chaves dos providers.
 load_dotenv(ENV_FILE, override=True)
 
-NOTIFY_RECONNECT_SECONDS = 5
+# Os agentes gravam as mensagens de outros processos: o servidor confere se ha novas.
+WATCH_SECONDS = 0.15
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 LEARNINGS_FILE = Path(__file__).resolve().parent.parent / "templates" / "conversation_learnings_and_guidelines.md"
@@ -191,7 +191,7 @@ _read_claude_oauth_token = read_claude_oauth_token
 
 
 async def _dispatch_clarify(
-    pool: asyncpg.Pool, agent_code: str, thread_id: int, content: str, broadcast,
+    pool: Database, agent_code: str, thread_id: int, content: str, broadcast,
 ) -> None:
     """Posta uma frase CLARIFY com delay e indicador de digitando.
 
@@ -303,7 +303,7 @@ def _ts() -> str:
     return datetime.now().strftime("%d/%m %H:%M:%S")
 
 
-async def _refresh_agent_workspace(pool: asyncpg.Pool, agent_code: str) -> None:
+async def _refresh_agent_workspace(pool: Database, agent_code: str) -> None:
     """Recria o workspace do agente (agents/<codigo>/) com perfil e camadas atuais."""
     try:
         agent = await repo.get_agent(pool, agent_code)
@@ -323,33 +323,57 @@ async def _refresh_agent_workspace(pool: asyncpg.Pool, agent_code: str) -> None:
         print(f"[{_ts()}] [workspace] erro ao regenerar workspace de {agent_code}: {exc!r}", flush=True)
 
 
-async def _refresh_all_workspaces(pool: asyncpg.Pool) -> None:
+async def _refresh_all_workspaces(pool: Database) -> None:
     """Regenera os workspaces de todos os agentes."""
     agents = await repo.list_agents(pool)
     for agent in agents:
         await _refresh_agent_workspace(pool, agent["code"])
 
 
-async def _on_notify(pool, settings, _conn, _pid, _channel, payload: str) -> None:
-    raw = json.loads(payload)
-    # O NOTIFY so traz as colunas de messages; busca a versao com os joins.
-    enriched = await repo.get_message(pool, raw["id"])
-    data = enriched if enriched is not None else raw
+async def _deliver(pool: Database, settings, message_id: int) -> None:
+    """Mostra a mensagem nova no dashboard e acorda quem deve responder."""
+    data = await repo.get_message(pool, message_id)
+    if data is None:
+        return   # apagada nesse meio tempo
     await manager.broadcast({"event": "new_message", "data": jsonable_encoder(data)})
     if settings.autonomous_mode:
         await autonomous_runner.handle_notification(pool, data, manager.broadcast)
 
 
-async def _active_sessions_heartbeat(pool: asyncpg.Pool) -> None:
+async def _watch_messages(pool: Database, settings) -> None:
+    last: int | None = None
+    running: set[asyncio.Task] = set()   # sem a referencia, a tarefa pode ser descartada no meio
+
+    def finished(task: asyncio.Task) -> None:
+        running.discard(task)
+        if not task.cancelled() and task.exception():
+            print(f"[mensagens] erro ao entregar: {task.exception()!r}", flush=True)
+
+    while True:
+        try:
+            if last is None:
+                last = await pool.fetchval("SELECT coalesce(max(id), 0) FROM messages")
+            for row in await pool.fetch("SELECT id FROM messages WHERE id > ?1 ORDER BY id", last):
+                last = row["id"]
+                task = asyncio.create_task(_deliver(pool, settings, last))
+                running.add(task)
+                task.add_done_callback(finished)
+            await asyncio.sleep(WATCH_SECONDS)
+        except Exception as exc:
+            print(f"[mensagens] erro ao conferir novas: {exc!r}", flush=True)
+            await asyncio.sleep(2)
+
+
+async def _active_sessions_heartbeat(pool: Database) -> None:
     """A cada 30 s reenvia active_sessions com o estado do banco (corrige session_stop perdido)."""
     while True:
         try:
             await asyncio.sleep(30)
             rows = await pool.fetch(
                 "SELECT a.code AS agent_code, dl.thread_id "
-                "FROM agent_hub.dispatch_locks dl "
-                "JOIN agent_hub.agents a ON a.id = dl.agent_id "
-                "WHERE dl.locked_at > now() - interval '10 minutes'"
+                "FROM dispatch_locks dl "
+                "JOIN agents a ON a.id = dl.agent_id "
+                "WHERE dl.locked_at > ago(600)"
             )
             active = [{"agent_code": r["agent_code"], "thread_id": r["thread_id"]} for r in rows]
             await manager.broadcast({"event": "active_sessions", "data": active})
@@ -359,32 +383,7 @@ async def _active_sessions_heartbeat(pool: asyncpg.Pool) -> None:
             print(f"[heartbeat] erro: {exc!r}", flush=True)
 
 
-async def _notify_watchdog(app: FastAPI, pool, settings) -> None:
-    """Mantem a conexao de LISTEN viva, reconectando se ela cair."""
-    while True:
-        conn = None
-        try:
-            conn = await asyncpg.connect(dsn=settings.dsn)
-            app.state.notify_conn = conn
-
-            async def on_notify(c, pid, channel, payload):
-                await _on_notify(pool, settings, c, pid, channel, payload)
-
-            await conn.add_listener("agent_hub_messages", on_notify)
-            print("[notify] conectado e escutando agent_hub_messages")
-            while not conn.is_closed():
-                await asyncio.sleep(NOTIFY_RECONNECT_SECONDS)
-            print("[notify] conexao caiu, reconectando...")
-        except asyncio.CancelledError:
-            if conn is not None:
-                await conn.close()
-            raise
-        except Exception as exc:
-            print(f"[notify] erro na conexao de LISTEN: {exc!r}")
-        await asyncio.sleep(NOTIFY_RECONNECT_SECONDS)
-
-
-async def _check_startup(pool: asyncpg.Pool) -> None:
+async def _check_startup(pool: Database) -> None:
     """Verifica configuracoes criticas ao iniciar e imprime avisos no console."""
     try:
         await pool.fetchval("SELECT 1")
@@ -407,14 +406,9 @@ async def lifespan(app: FastAPI):
 
     await _check_startup(pool)
 
-    try:
-        await repo.ensure_performance_schema(pool)
-    except Exception as exc:
-        print(f"[startup] aviso: metricas de desempenho indisponiveis (rode db/migrate.py): {exc!r}", flush=True)
-
     # Locks de dispatch de uma execucao anterior do servidor sao sempre obsoletos.
     try:
-        result = await pool.fetch("DELETE FROM agent_hub.dispatch_locks RETURNING agent_id")
+        result = await pool.fetch("DELETE FROM dispatch_locks RETURNING agent_id")
         if result:
             print(f"[startup] {len(result)} dispatch lock(s) obsoleto(s) removido(s)", flush=True)
     except Exception as exc:
@@ -423,7 +417,7 @@ async def lifespan(app: FastAPI):
     # Garante que todos os workspaces estejam atualizados ao iniciar o servidor.
     asyncio.create_task(_refresh_all_workspaces(pool))
 
-    watchdog_task = asyncio.create_task(_notify_watchdog(app, pool, settings))
+    watchdog_task = asyncio.create_task(_watch_messages(pool, settings))
     heartbeat_task = asyncio.create_task(_active_sessions_heartbeat(pool))
     background = [watchdog_task, heartbeat_task, asyncio.create_task(live_agents.reaper())]
     if settings.autonomous_mode:
@@ -883,7 +877,7 @@ async def api_save_hub_project(body: HubProjectIn):
         row = await repo.update_hub_project(pool, body.id, name, body.description)
     except repo.NotFoundError as exc:
         _handle_not_found(exc)
-    except asyncpg.UniqueViolationError:
+    except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Renomear assim repetiria o código de uma camada de outro projeto.")
     # o codigo das camadas muda com o nome do projeto
     asyncio.create_task(_refresh_all_workspaces(pool))
@@ -1109,7 +1103,7 @@ async def api_rename_thread(thread_id: int, body: ThreadPatchIn):
         raise HTTPException(status_code=400, detail="Título não pode ser vazio")
     pool = await get_pool()
     await pool.execute(
-        "UPDATE threads SET title = $1, updated_at = now() WHERE id = $2",
+        "UPDATE threads SET title = ?1, updated_at = now() WHERE id = ?2",
         title, thread_id,
     )
     return {"ok": True}
@@ -1125,7 +1119,7 @@ class HumanMessageIn(BaseModel):
 
 
 async def _project_agents(
-    pool: asyncpg.Pool, agents: list[dict], hub_project_id: int | None
+    pool: Database, agents: list[dict], hub_project_id: int | None
 ) -> tuple[list[dict], dict[str, list[dict]]]:
     """Agentes com vinculo a alguma camada do projeto, e as camadas de cada um nele."""
     out, by_code = [], {}
@@ -1245,9 +1239,9 @@ async def api_human_message(body: HumanMessageIn):
     async def _since_posted(sender_type: str) -> bool:
         """Alguem desse tipo ja escreveu (de forma visivel) depois da mensagem do humano?"""
         return await pool.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = $1 AND id > $2 AND sender_type = $3 "
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND id > ?2 AND sender_type = ?3 "
             "AND content NOT LIKE '[execucao automatica]%' "
-            "AND NOT COALESCE((metadata->>'hidden_duplicate')::boolean, FALSE))",
+            "AND NOT COALESCE(metadata->>'hidden_duplicate', FALSE))",
             thread_id, posted["id"], sender_type,
         )
 
@@ -1429,7 +1423,7 @@ async def api_patch_message(msg_id: int, body: PatchMessageIn):
     # 2. Remove todas as mensagens posteriores na mesma thread (respostas de agentes
     #    estao desatualizadas apos a edicao; hidden_duplicates de dispatch tambem somem).
     await pool.execute(
-        "DELETE FROM agent_hub.messages WHERE thread_id = $1 AND id > $2",
+        "DELETE FROM messages WHERE thread_id = ?1 AND id > ?2",
         thread_id, msg_id,
     )
 
@@ -1453,7 +1447,7 @@ async def api_patch_message(msg_id: int, body: PatchMessageIn):
     # 5. Atualiza metadata com novos destinatarios (se houver @mencao).
     if recipients:
         await pool.execute(
-            "UPDATE agent_hub.messages SET metadata = $1::jsonb WHERE id = $2",
+            "UPDATE messages SET metadata = ?1 WHERE id = ?2",
             {"all_targets": [a["code"] for a in recipients], "edited": True}, msg_id,
         )
 
@@ -1514,9 +1508,9 @@ async def ws_feed(ws: WebSocket):
         pool = await get_pool()
         active_rows = await pool.fetch(
             "SELECT a.code AS agent_code, dl.thread_id "
-            "FROM agent_hub.dispatch_locks dl "
-            "JOIN agent_hub.agents a ON a.id = dl.agent_id "
-            "WHERE dl.locked_at > now() - interval '10 minutes'"
+            "FROM dispatch_locks dl "
+            "JOIN agents a ON a.id = dl.agent_id "
+            "WHERE dl.locked_at > ago(600)"
         )
         active = [{"agent_code": r["agent_code"], "thread_id": r["thread_id"]} for r in active_rows]
         if active:
