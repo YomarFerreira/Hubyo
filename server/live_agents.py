@@ -1,4 +1,5 @@
-"""Agentes que ficam abertos entre uma mensagem e outra (Claude Code com entrada stream-json).
+"""Agentes que ficam abertos entre uma mensagem e outra (Claude Code com entrada stream-json;
+Codex e Gemini em rpc_live).
 
 Abrir o programa, conectar as ferramentas e reler a conversa leva varios segundos. Aberto, o
 agente responde na hora e lembra do que ja leu. Ha um processo por agente e conversa; ele fecha
@@ -34,7 +35,8 @@ def enabled() -> bool:
 def signature(command: str, env: dict[str, str], workspace: Path) -> str:
     """Muda quando o agente precisa ser reaberto: comando, ambiente, perfil ou permissoes."""
     digest = hashlib.sha256(json.dumps([command, sorted(env.items())]).encode())
-    files = [workspace / n for n in ("CLAUDE.md", ".mcp.json", ".agent_hub.json", ".claude/settings.json")]
+    files = [workspace / n for n in ("CLAUDE.md", "AGENTS.md", ".mcp.json", ".agent_hub.json", ".claude/settings.json",
+                                     ".gemini/settings.json")]
     if files[0].is_file():
         files += [Path(p.strip()) for p in re.findall(r"^@(.+)$", files[0].read_text(encoding="utf-8"), re.M)]
     for path in files:
@@ -139,12 +141,13 @@ def get(key: str, sign: str) -> LiveAgent | None:
     return None
 
 
-def launch(key: str, sign: str, command: str, workspace: Path, env: dict[str, str]) -> LiveAgent:
+def launch(key: str, sign: str, command: str, workspace: Path, env: dict[str, str],
+           agent_class: type[LiveAgent] = LiveAgent) -> LiveAgent:
     drop(key)
     idle = sorted((a for a in list(_open.values()) if not a.busy), key=lambda a: a.last_used)
     for agent in idle[:max(0, len(_open) - MAX_LIVE + 1)]:
         drop(agent.key)
-    agent = LiveAgent(key, sign, command, workspace, env)
+    agent = agent_class(key, sign, command, workspace, env)
     agent.busy = True
     with _guard:
         _open[key] = agent

@@ -613,9 +613,9 @@ ser iguais aos do textarea */
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .sh-performance { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
-#a-connectors-row { margin-right: auto; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
-#a-connectors { flex: 0 0 auto; width: auto; margin: 0; }
-#a-connectors-row.hidden { display: none; }
+.cfg-checks { margin-right: auto; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--muted); }
+.cfg-checks label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.cfg-form .cfg-checks input { flex: 0 0 auto; width: auto; min-width: 0; margin: 0; }
 .reading-badge { display: inline-flex; color: var(--muted); }
 .reading-eye { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; animation: eye-blink 4s infinite; }
 .reading-eye circle { fill: currentColor; stroke: none; animation: eye-look 4s infinite ease-in-out; }

@@ -100,11 +100,12 @@ async def upsert_agent(
     cli_path: str | None = None,
     transport: str | None = None,
     use_connectors: bool | None = None,
+    keep_open: bool | None = None,
 ) -> dict[str, Any]:
     row = await pool.fetchrow(
         """
-        INSERT INTO agents (code, display_name, description, color, profile_id, model, provider, cli_path, transport, use_connectors)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, TRUE))
+        INSERT INTO agents (code, display_name, description, color, profile_id, model, provider, cli_path, transport, use_connectors, keep_open)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, TRUE), coalesce(?11, TRUE))
         ON CONFLICT (code) DO UPDATE
             SET display_name = EXCLUDED.display_name,
                 description = EXCLUDED.description,
@@ -115,11 +116,12 @@ async def upsert_agent(
                 cli_path = EXCLUDED.cli_path,
                 transport = EXCLUDED.transport,
                 use_connectors = coalesce(?10, agents.use_connectors),
+                keep_open = coalesce(?11, agents.keep_open),
                 updated_at = now()
         RETURNING *
         """,
         code, display_name, description, color, profile_id, model or None,
-        provider or "anthropic", cli_path or None, transport or None, use_connectors,
+        provider or "anthropic", cli_path or None, transport or None, use_connectors, keep_open,
     )
     return _row(row)
 

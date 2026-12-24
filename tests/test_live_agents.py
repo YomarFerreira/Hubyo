@@ -12,7 +12,38 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server import autonomous_runner as runner, live_agents
+from server import autonomous_runner as runner, live_agents, rpc_live
+
+FAKE_CODEX = """
+import sys, json, os, time
+mode = open("modo").read()
+n = 0
+def out(**m): print(json.dumps(m), flush=True)
+for line in sys.stdin:
+    m = json.loads(line); p = m.get("params", {})
+    if m.get("method") == "initialize":
+        if mode == "nao abre": sys.exit(3)
+        out(id=m["id"], result={})
+    elif m.get("method") == "thread/start":
+        out(id=m["id"], result={"thread": {"id": "t"},
+            "sandbox": {"type": "dangerFullAccess" if mode == "sem limite" else "workspaceWrite"}})
+    elif m.get("method") == "turn/start":
+        n += 1
+        if mode == "recusa": out(id=m["id"], error={"message": "nao"}); continue
+        out(id=99, method="item/commandExecution/requestApproval", params={"threadId": "t"})
+        assert "error" in json.loads(sys.stdin.readline())
+        out(id=m["id"], result={"turn": {"id": "1"}})
+        out(method="turn/completed", params={"threadId": "outra", "turn": {"status": "completed"}})
+        call = {"type": "mcpToolCall", "id": "c", "server": "agent-hub", "tool": "post_message", "arguments": {"content": "oi"}}
+        if mode == "cai no meio":
+            out(method="item/started", params={"threadId": "t", "item": call}); sys.exit(1)
+        if mode == "trava": time.sleep(30)
+        text = f"{os.getpid()} {n} " + open(os.environ["AGENT_HUB_TURN_FILE"]).read() + p["input"][0]["text"]
+        out(method="item/completed", params={"threadId": "t", "item": call})
+        out(method="item/completed", params={"threadId": "t", "item": {"type": "agentMessage", "id": "a", "text": text}})
+        bad = {"status": "failed", "error": {"message": "usage limit"}}
+        out(method="turn/completed", params={"threadId": "t", "turn": bad if mode == "erro" else {"status": "completed"}})
+"""
 
 FAKE = """
 import sys, json, os
@@ -28,6 +59,38 @@ for line in sys.stdin:
     print(json.dumps({"type": "system", "subtype": "init", "tools": ["post_message"]}), flush=True)
     print(json.dumps({"type": "result", "subtype": "success", "is_error": "ERRO" in text,
                       "result": f"{os.getpid()} {n} {turn} {text}"}), flush=True)
+"""
+
+FAKE_GEMINI = """
+import sys, json, os, time
+mode = open("modo").read()
+n = 0
+def out(**m): print(json.dumps(m), flush=True)
+def update(kind, session="s", **u): out(method="session/update", params={"sessionId": session, "update": {"sessionUpdate": kind, **u}})
+for line in sys.stdin:
+    m = json.loads(line); p = m.get("params", {})
+    if m.get("method") == "initialize":
+        if mode == "nao abre": sys.exit(3)
+        print("aviso solto", flush=True)
+        out(id=m["id"], result={})
+    elif m.get("method") == "session/new":
+        env = {e["name"]: e["value"] for e in p["mcpServers"][0]["env"]}
+        out(id=m["id"], result={"sessionId": "s"})
+    elif m.get("method") == "session/prompt":
+        n += 1
+        out(id=99, method="session/request_permission", params={"sessionId": "s"})
+        assert "error" in json.loads(sys.stdin.readline())
+        update("agent_thought_chunk", content={"type": "text", "text": "PENSAMENTO"})
+        update("agent_message_chunk", session="outra", content={"type": "text", "text": "OUTRA"})
+        call = {"toolCallId": "mcp_agent-hub_post_message__call_1"}
+        update("tool_call", status="in_progress", title="post", **call)
+        if mode == "cai no meio": sys.exit(1)
+        if mode == "trava": time.sleep(30)
+        update("tool_call_update", status="completed", content=[{"type": "content", "content": {"type": "text", "text": "ok"}}], **call)
+        for part in (f"{os.getpid()} {n} ", open(env["AGENT_HUB_TURN_FILE"]).read(), p["prompt"][0]["text"]):
+            update("agent_message_chunk", content={"type": "text", "text": part})
+        if mode == "erro": out(id=m["id"], error={"code": 429, "message": "usage limit"})
+        else: out(id=m["id"], result={"stopReason": "end_turn"})
 """
 
 
@@ -114,6 +177,60 @@ class Live(unittest.TestCase):
         with self.assertRaises(asyncio.CancelledError):
             asyncio.run(tick())
         self.assertEqual(live_agents.count(), 0)
+
+
+class CodexLiveTest(Live):
+    """O mesmo comportamento, falando com um `codex app-server` falso."""
+    test_stays_open_and_gets_only_what_is_new = test_reopens_with_whole_conversation_when_needed = None
+    test_dead_or_stuck_process = test_closes_when_idle = None
+
+    fake, protocol = FAKE_CODEX, "app-server"
+    closed = ("nao abre", "sem limite", "recusa")
+
+    def ask(self, mode="", timeout=20):
+        (self.ws / "fake.py").write_text(self.fake, encoding="utf-8")
+        (self.ws / ".mcp.json").write_text('{"mcpServers": {"agent-hub": {"command": "x", "args": []}}}')
+        (self.ws / "modo").write_text(mode)
+        fresh = mock.Mock(return_value=(b"reserva", b""))
+        real = runner._run_live
+
+        async def run(*a, stats, **k):
+            out = await runner._live_or_fresh("APP:9", stats, real(*a, stats=stats, agent_class=rpc_live.PROTOCOLS[self.protocol], **k), fresh)
+            stats.setdefault("warm", None)
+            return out
+        with mock.patch.object(runner, "_run_live", run):
+            text, warm = self.say({"AGENT_HUB_IS_AGENT_REPLY": "1"}, timeout)
+        return text, warm, fresh.called
+
+    def test_stays_open(self):
+        first, warm, fresh = self.ask()
+        self.assertEqual((warm, fresh), (False, False))
+        self.assertIn('["oi"]', first)
+        self.assertIn("IS_AGENT_REPLY", first)
+        self.messages.append((2, "tudo bem?"))
+        second, warm, fresh = self.ask()
+        self.assertEqual((warm, fresh, second.split()[:2]), (True, False, [first.split()[0], "2"]))
+        self.assertIn('["tudo bem?"]', second)
+
+    def test_falls_back_only_if_it_did_not_work_yet(self):
+        for mode in self.closed:
+            with self.subTest(mode):
+                self.assertTrue(self.ask(mode)[2])
+                self.assertEqual(live_agents.count(), 0)
+        for mode in ("cai no meio", "erro"):   # repetir poderia postar ou editar duas vezes
+            with self.subTest(mode):
+                text, _, fresh = self.ask(mode)
+                self.assertFalse(fresh)
+                self.assertEqual(live_agents.count(), 0)
+        self.assertIn("usage limit", text)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.ask("trava", timeout=1)
+        self.assertEqual(live_agents.count(), 0)
+
+
+class GeminiLiveTest(CodexLiveTest):
+    """Idem, com um `gemini --acp` falso."""
+    fake, protocol, closed = FAKE_GEMINI, "acp", ("nao abre",)
 
 
 class PipesTest(unittest.TestCase):

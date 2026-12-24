@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -49,6 +50,14 @@ def _codex_auth_info() -> dict | None:
     except Exception:
         return {}
     return info if isinstance(info, dict) else {}
+
+
+def _own_mcp_servers() -> list[str]:
+    """Conectores que o usuario configurou no proprio Codex."""
+    try:
+        return list(tomllib.loads((_codex_home() / "config.toml").read_text(encoding="utf-8")).get("mcp_servers", {}))
+    except (OSError, ValueError):
+        return []
 
 
 # Resposta do proprio Codex, por executavel: (instante, login).
@@ -180,8 +189,29 @@ class CodexCliAdapter(CLIAdapter):
         extras = {"CODEX_API_KEY": key} if key and not codex_login(cli_path) else None
         return CLITransport(command=cmd, env_extras=extras)
 
-    def workspace_flags(self, workspace: Path) -> str:
+    def workspace_flags(self, workspace: Path, connectors: bool = True) -> str:
         """Chat (MCP) e escrita so no workspace e nas camadas de Escrita do agente."""
+        options, write_dirs = self._workspace_options(workspace, connectors)
+        return "".join(f' -c "{o}"' for o in options) + "".join(f' --add-dir "{d}"' for d in write_dirs)
+
+    def build_live_transport(
+        self, workspace: Path, model: str | None, cli_path: str | None = None, connectors: bool = True
+    ) -> CLITransport | None:
+        if not codex_login(cli_path):   # a chave salva no Hubyo so vale no `codex exec`
+            return None
+        bin_ = cli_path or shutil.which("codex") or "codex"
+        model = model or default_model(_PROVIDER)
+        options, write_dirs = self._workspace_options(workspace, connectors)
+        roots = ", ".join(f"'{d}'" for d in write_dirs)
+        options = ["approval_policy='never'", *options, f"sandbox_workspace_write.writable_roots=[{roots}]"]
+        if model:
+            options.append(f"model='{model}'")
+        return CLITransport(command=f'"{bin_}" app-server' + "".join(f' -c "{o}"' for o in options),
+                            live_protocol="app-server")
+
+    @staticmethod
+    def _workspace_options(workspace: Path, connectors: bool = True) -> tuple[list[str], list[str]]:
+        """As opcoes de configuracao e as pastas em que o agente escreve."""
         def load(name: str) -> dict:
             path = workspace / name
             return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -191,24 +221,29 @@ class CodexCliAdapter(CLIAdapter):
             "sandbox_workspace_write.network_access=true",   # git, npm etc., como nos outros
             "project_doc_max_bytes=200000",
         ]
+        if not connectors:
+            options += ["features.apps=false", "features.plugins=false",
+                        *(f"mcp_servers.{name}.enabled=false" for name in _own_mcp_servers())]
         hub = load(".mcp.json").get("mcpServers", {}).get("agent-hub")
         if hub:
             args = ", ".join(f"'{a}'" for a in hub["args"])
             options += [
                 f"mcp_servers.agent-hub.command='{hub['command']}'",
                 f"mcp_servers.agent-hub.args=[{args}]",
-                "mcp_servers.agent-hub.env_vars=['AGENT_HUB_THREAD_ID', 'AGENT_HUB_IS_AGENT_REPLY', 'AGENT_HUB_SOCIAL']",
+                "mcp_servers.agent-hub.env_vars=['AGENT_HUB_THREAD_ID', 'AGENT_HUB_IS_AGENT_REPLY', 'AGENT_HUB_SOCIAL', "
+                "'AGENT_HUB_TURN_FILE']",
                 "mcp_servers.agent-hub.default_tools_approval_mode='approve'",
                 # So comeca com o chat pronto; sem isto, as vezes ele iniciava sem as ferramentas.
                 "mcp_servers.agent-hub.required=true",
                 "mcp_servers.agent-hub.startup_timeout_sec=60",
-                # Sem os nomes, ele gasta de 8 a 10 s procurando as ferramentas do chat.
+                # Sem os nomes, ele gasta de 8 a 10 s procurando as ferramentas do chat; sem os campos
+                # obrigatorios, erra algumas vezes antes de conseguir postar.
                 "developer_instructions='No exec, chame direto tools.mcp__agent_hub__get_thread({thread_id}) e "
-                "tools.mcp__agent_hub__post_message({thread_id, content, notify}), sem procurar em ALL_TOOLS "
-                "nem comentar antes.'",
+                "tools.mcp__agent_hub__post_message({thread_id, content, msg_type, notify}), sem procurar em "
+                "ALL_TOOLS nem comentar antes. Em conversa comum, msg_type e note e notify e false. Para um "
+                "colega agir, inclua target_agent_code e notify true.'",
             ]
-        dirs = "".join(f' --add-dir "{d}"' for d in load(".agent_hub.json").get("write_dirs", []))
-        return "".join(f' -c "{o}"' for o in options) + dirs
+        return options, load(".agent_hub.json").get("write_dirs", [])
 
     def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         login = codex_login(cli_path)

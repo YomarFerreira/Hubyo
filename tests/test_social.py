@@ -388,6 +388,42 @@ class Distributor(unittest.TestCase):
         self.assertIn(f'--add-dir "{rw}"', flags)
         self.assertIn("mcp_servers.agent-hub.command=", flags)
 
+    def test_connectors_can_be_turned_off_everywhere(self):
+        import tempfile
+        from server.providers import ProviderRegistry, codex_cli
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(codex_cli, "_codex_home", return_value=Path(d)):
+            (Path(d) / "config.toml").write_text("[mcp_servers.banco]\ncommand = 'x'\n", encoding="utf-8")
+            for provider, expected in (("openai", "mcp_servers.banco.enabled=false"),
+                                       ("google", "--allowed-mcp-server-names agent-hub")):
+                flags = ProviderRegistry.get(provider).workspace_flags
+                self.assertIn(expected, flags(Path(d), False))
+                self.assertNotIn(expected, flags(Path(d), True))
+
+    def test_codex_kept_open_has_the_same_limits(self):
+        import json, tempfile
+        from server.providers import ProviderRegistry, codex_cli
+        codex = ProviderRegistry.get("openai")
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / ".agent_hub.json").write_text(json.dumps({"write_dirs": ["C:/camada"]}), encoding="utf-8")
+            with mock.patch.object(codex_cli, "codex_login", return_value="chatgpt"):
+                command = codex.build_live_transport(ws, "modelo-x").command
+            with mock.patch.object(codex_cli, "codex_login", return_value=None):
+                self.assertIsNone(codex.build_live_transport(ws, None))   # a chave do Hubyo so vale no exec
+        for option in ("app-server", "approval_policy='never'", "sandbox_mode='workspace-write'",
+                       "writable_roots=['C:/camada']", "model='modelo-x'"):
+            self.assertIn(option, command)
+        live = ProviderRegistry.get("google").build_live_transport(Path("."), "modelo-x", connectors=False)
+        self.assertEqual(live.live_protocol, "acp")
+        for command in (live.command, ProviderRegistry.get("google").build_transport("oi", None).command):
+            policy = Path(command.split('--policy "')[1].split('"')[0])   # sem terminal: ele ignora as pastas
+            self.assertIn('toolName = "run_shell_command"\ndecision = "deny"', policy.read_text(encoding="utf-8"))
+        for option in (" --acp", "--model modelo-x", "--approval-mode yolo", "--allowed-mcp-server-names agent-hub"):
+            self.assertIn(option, live.command)
+        self.assertNotIn("stream-json", live.command)
+        self.assertEqual(live.env_extras["GEMINI_CLI_TRUST_WORKSPACE"], "true")
+        self.assertNotIn(" -p ", live.command)
+
     def test_model_check_tells_busy_from_unavailable(self):
         import io
         import urllib.error

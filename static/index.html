@@ -192,7 +192,10 @@
           </div>
           <!-- Linha 3: ações -->
           <div class="cfg-form" style="justify-content:flex-end">
-            <label id="a-connectors-row" title="Bancos de dados, e-mail e outros conectores configurados no Claude Code. Sem eles, o agente abre mais rápido."><input id="a-connectors" type="checkbox" checked /> Usar os conectores da minha conta</label>
+            <div class="cfg-checks">
+              <label title="Bancos de dados, e-mail e outras ferramentas configuradas no programa do provedor. Sem elas, o agente abre mais rápido."><input id="a-connectors" type="checkbox" checked /> Usar os conectores da minha conta</label>
+              <label title="O agente continua aberto por alguns minutos depois de responder. As respostas seguintes saem bem mais rápido, em troca de mais memória do computador."><input id="a-keep-open" type="checkbox" checked /> Manter aberto entre as mensagens</label>
+            </div>
             <button type="submit" class="btn-primary" style="flex:0 0 auto">Salvar agente</button>
             <button type="button" id="a-cancel" class="btn-icon" style="flex:0 0 auto">Cancelar</button>
           </div>

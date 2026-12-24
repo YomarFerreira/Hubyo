@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS agents (
     profile_id      INTEGER REFERENCES profiles(id) ON DELETE SET NULL,
     -- Forca do pedido de parada: quanto maior, menos explicito precisa ser o pedido.
     stop_strength   INTEGER NOT NULL DEFAULT 50 CHECK (stop_strength BETWEEN 0 AND 100),
-    use_connectors  INTEGER NOT NULL DEFAULT 1            -- conectores da conta, alem do chat
+    use_connectors  INTEGER NOT NULL DEFAULT 1,           -- conectores da conta, alem do chat
+    keep_open       INTEGER NOT NULL DEFAULT 1            -- fica aberto entre as mensagens
 );
 
 -- Projetos do hub (ex: "Loja"): agrupam camadas e conversas, para os contextos nao se misturarem.

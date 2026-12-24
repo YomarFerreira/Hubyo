@@ -126,10 +126,12 @@ class CLITransport:
         command: str,
         env_extras: dict[str, str] | None = None,
         stream_json: bool = True,
+        live_protocol: str | None = None,
     ) -> None:
         self.command = command
         self.env_extras: dict[str, str] = env_extras or {}
         self.stream_json = stream_json
+        self.live_protocol = live_protocol   # como falar com ele aberto (ver rpc_live)
 
 
 # ---------------------------------------------------------------- base adapter
@@ -185,10 +187,17 @@ class CLIAdapter(BaseAdapter, ABC):
     """Adapter that drives a local CLI binary."""
     transport_type = TransportType.CLI
 
-    def workspace_flags(self, workspace: Path) -> str:
+    def workspace_flags(self, workspace: Path, connectors: bool = True) -> str:
         """Opcoes extras para trabalhar como agente no workspace (chat e pastas de escrita),
-        quando o CLI nao le isso de um arquivo de la."""
+        quando o CLI nao le isso de um arquivo de la. connectors=False: das ferramentas da
+        conta do usuario, nenhuma; so o chat."""
         return ""
+
+    def build_live_transport(
+        self, workspace: Path, model: str | None, cli_path: str | None = None, connectors: bool = True
+    ) -> CLITransport | None:
+        """Comando que deixa o agente aberto, se for outro que nao o comum; None se agora nao da (ex: sem login)."""
+        return None
 
     @abstractmethod
     def build_transport(

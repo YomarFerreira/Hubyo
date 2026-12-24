@@ -1,11 +1,13 @@
 """Banco local: consultas do hub em um arquivo temporario, sem tocar no banco de verdade."""
 import asyncio
+import contextlib
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 import unittest.mock
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from server import idle_chat, repository as repo, web_app
-from server.db import Database, search_terms
+from server.db import Database, connect, search_terms
 
 WRITER = """
 import sys; sys.path.insert(0, sys.argv[1])
@@ -54,6 +56,23 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs((await repo.get_agent(self.db, "API"))["use_connectors"], False)
         await repo.upsert_agent(self.db, "API", "Ágata")   # sem informar, mantem
         self.assertIs((await repo.get_agent(self.db, "API"))["use_connectors"], False)
+
+    async def test_upgrades_old_database(self):
+        self.assertIs((await repo.get_agent(self.db, "APP"))["keep_open"], True)
+        await repo.upsert_agent(self.db, "APP", "Moreti", keep_open=False)
+        await repo.upsert_agent(self.db, "APP", "Moreti")
+        self.assertIs((await repo.get_agent(self.db, "APP"))["keep_open"], False)
+        old = Path(self.dir.name) / "antigo.db"
+        with contextlib.closing(sqlite3.connect(old)) as c:   # a tabela como era na versao 1
+            c.execute("CREATE TABLE agents (code TEXT, display_name TEXT,\n"
+                      "  use_connectors INTEGER NOT NULL DEFAULT 1   -- conectores da conta\n)")
+            c.execute("INSERT INTO agents (code, display_name) VALUES ('X', 'Xis')")
+            c.execute("PRAGMA user_version = 1")
+            c.commit()
+        with ThreadPoolExecutor(6) as pool:   # varios programas abrindo ao mesmo tempo
+            for c in pool.map(lambda _: connect(old), range(6)):
+                self.assertEqual(c.execute("SELECT display_name, keep_open FROM agents").fetchall(), [("Xis", 1)])
+                c.close()
 
     async def test_alphabetical_ignores_accents(self):
         await repo.set_access(self.db, "APP", "LOJA-API", "ro")

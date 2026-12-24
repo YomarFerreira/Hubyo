@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from pathlib import Path
 
 from server.providers.base import (
     CLIAdapter,
@@ -16,6 +17,9 @@ from server.providers.gemini_api import GeminiApiAdapter, _fetch_gemini_models
 
 _PROVIDER  = "google"
 _TRANSPORT = "cli"
+
+
+_POLICY = Path(__file__).resolve().parents[2] / "templates" / "gemini_policy.toml"
 
 
 def detect_gemini_path() -> str | None:
@@ -44,16 +48,31 @@ class GeminiCliAdapter(CLIAdapter):
         model = model or default_model(_PROVIDER)
         model_flag = f" --model {model}" if model else ""
         prompt_esc = prompt.replace('"', '\\"').replace("\n", "\\n")
-        # yolo: sem ninguem para aprovar; o alcance dos arquivos vem do .gemini/settings.json.
+        # yolo: sem ninguem para aprovar. O alcance dos arquivos vem do .gemini/settings.json, e o
+        # terminal, que passaria por cima dele, fica desligado em _POLICY.
         cmd = (
             f'"{bin_}" -p "{prompt_esc}"{model_flag}'
+            f' --policy "{_POLICY}"'
             f" --approval-mode yolo --skip-trust --output-format stream-json"
         )
         # Passa a API Key via env se disponível; senão, o CLI usa as credenciais
         # armazenadas via `gemini auth` (arquivo ~/.gemini/credentials.json)
         api_key = os.environ.get("GEMINI_API_KEY", "")
         env_extras = {"GEMINI_API_KEY": api_key} if api_key else {}
+        # So com --skip-trust, ele ignora o .gemini/settings.json do agente e fica sem o chat.
+        env_extras["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
         return CLITransport(command=cmd, env_extras=env_extras)
+
+    def workspace_flags(self, workspace: Path, connectors: bool = True) -> str:
+        return "" if connectors else " --allowed-mcp-server-names agent-hub -e none"
+
+    def build_live_transport(
+        self, workspace: Path, model: str | None, cli_path: str | None = None, connectors: bool = True
+    ) -> CLITransport | None:
+        common = self.build_transport("", model, cli_path)
+        command = common.command.replace(' -p ""', " --acp", 1).replace(" --output-format stream-json", "")
+        return CLITransport(command + self.workspace_flags(workspace, connectors), common.env_extras,
+                            live_protocol="acp")
 
     def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         bin_ = shutil.which(cli_path or "gemini")

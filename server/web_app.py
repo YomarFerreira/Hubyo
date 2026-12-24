@@ -538,6 +538,7 @@ class AgentIn(BaseModel):
     provider: str = "anthropic"
     cli_path: str | None = None
     use_connectors: bool | None = None   # None = mantem como esta
+    keep_open: bool | None = None        # idem
     transport: str | None = None  # 'cli' | 'api' | 'sdk' | 'mcp' | None = provider default
 
 
@@ -798,7 +799,7 @@ async def api_upsert_agent(body: AgentIn):
     result = await repo.upsert_agent(
         pool, body.code, body.display_name, body.description, body.color,
         body.profile_id, body.model, body.provider, body.cli_path, normalized_transport,
-        body.use_connectors,
+        body.use_connectors, body.keep_open,
     )
     asyncio.create_task(_refresh_agent_workspace(pool, body.code))
     return result

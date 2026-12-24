@@ -17,12 +17,12 @@ from typing import Any, AsyncIterator, Iterable, Iterator
 from server.config import ROOT, Settings, load_settings
 
 SCHEMA_FILE = ROOT / "db" / "schema.sql"
-SCHEMA_VERSION = 1            # ao mudar o schema, aumente e trate a versao antiga em _prepare
+SCHEMA_VERSION = 2            # ao mudar o schema, aumente e trate a versao antiga em _prepare
 BUSY_TIMEOUT_SECONDS = 15
 
 # O SQLite nao tem estes tipos: a conversao e pelo nome da coluna.
 _DATES = {"created_at", "updated_at", "delivered_at", "read_at", "locked_at"}
-_BOOLEANS = {"is_active", "notify_target", "use_connectors", "enabled", "warm", "writes"}
+_BOOLEANS = {"is_active", "notify_target", "use_connectors", "keep_open", "enabled", "warm", "writes"}
 _JSON = {"metadata"}
 
 
@@ -85,12 +85,28 @@ def _rows(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
     return [{c: _decode(c, v) for c, v in zip(columns, row)} for row in cursor.fetchall()]
 
 
+def _upgrade_from_1(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Confere de novo com a trava: outro processo pode ter atualizado enquanto este esperava.
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+            conn.execute("ALTER TABLE agents ADD COLUMN keep_open INTEGER NOT NULL DEFAULT 1")
+            conn.execute("PRAGMA user_version = 2")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def _prepare(conn: sqlite3.Connection) -> None:
     """Cria as tabelas na primeira vez. Outro processo pode estar fazendo o mesmo agora."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
         raise RuntimeError("O banco foi criado por uma versao mais nova do Hubyo. Atualize o codigo.")
     if version == SCHEMA_VERSION:
+        return
+    if version == 1:
+        _upgrade_from_1(conn)
         return
     conn.execute("PRAGMA journal_mode = WAL")
     schema = SCHEMA_FILE.read_text(encoding="utf-8")

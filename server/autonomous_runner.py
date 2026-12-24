@@ -6,6 +6,7 @@ Ativo apenas com AUTONOMOUS_MODE=true. Cada execucao roda headless
 import asyncio
 import contextlib
 import contextvars
+import functools
 import json
 import os
 import random
@@ -28,6 +29,7 @@ from server import conversation
 from server import live_agents
 from server import project_scaffold as scaffold
 from server import repository as repo
+from server import rpc_live
 from server import social as social_life
 from server.db import Database
 from server.providers import ProviderRegistry
@@ -255,6 +257,7 @@ async def _maybe_dispatch(pool: Database, message: dict[str, Any], broadcast: Br
     agent_cli_path  = agent_row["cli_path"]  if agent_row else None
     agent_transport = agent_row["transport"] if agent_row else None
     connectors = agent_row.get("use_connectors", True) if agent_row else True
+    keep_open = agent_row.get("keep_open", True) if agent_row else True
 
     if social and social["kind"] == "idle_reply":
         if not can_idle_chat(agent_provider, agent_transport):
@@ -327,7 +330,7 @@ async def _maybe_dispatch(pool: Database, message: dict[str, Any], broadcast: Br
                           is_agent_dispatch=is_agent_dispatch,
                           is_explicit_mention=is_explicit_mention, floor=floor,
                           read_only=read_only, followup=followup, project_note=project_note,
-                          social=social, connectors=connectors, asked_at=message.get("created_at"))
+                          social=social, connectors=connectors, keep_open=keep_open, asked_at=message.get("created_at"))
     )
 
 
@@ -628,6 +631,8 @@ def kill_thread_sessions(thread_id: int | None) -> int:
     for key in list(_pending_followups.keys()):
         if suffix is None or key.endswith(suffix):
             _pending_followups.pop(key, None)
+    # Quem ainda esta abrindo o programa nao aparece em _running_procs: para antes de comecar.
+    _stopped.update(k for k in _active_sessions if suffix is None or k.endswith(suffix))
     for key in list(_running_procs.keys()):
         if suffix is None or key.endswith(suffix):
             proc = _running_procs.get(key)
@@ -1313,6 +1318,7 @@ async def _dispatch(
     project_note: str = "",
     social: dict | None = None,
     connectors: bool = True,
+    keep_open: bool = True,
     asked_at: datetime | None = None,
 ) -> None:
     """Executa o agente na thread e trata o resultado (resposta, erros, follow-ups)."""
@@ -1381,14 +1387,22 @@ async def _dispatch(
                     "garantir o modo somente leitura, e não quero arriscar mexer no projeto real.",
                 )
                 return
-            stay_open = (live_agents.enabled() and adapter.uses_claude_code and not idle
-                         and kind != "stopped" and (project_dir / ".mcp.json").is_file())
+            if not keep_open:
+                live_agents.drop(session_key)   # a opcao foi desligada
+            stay_open = (live_agents.enabled() and keep_open and not idle and kind != "stopped"
+                         and (project_dir / ".mcp.json").is_file())
             transport = await asyncio.to_thread(
-                adapter.build_transport, None if stay_open else _one_line(prompt), agent_model, agent_cli_path)
+                adapter.build_transport, None if stay_open and adapter.uses_claude_code else _one_line(prompt),
+                agent_model, agent_cli_path)
+            opened: CLITransport | None = None   # quando ficar aberto pede outro comando; transport vira a reserva
             hub_mcp = project_dir / ".mcp.json"
             if not adapter.uses_claude_code:
                 scaffold.write_agents_md(project_dir)   # sempre com o protocolo e as diretrizes atuais
-                transport.command += adapter.workspace_flags(project_dir)
+                transport.command += adapter.workspace_flags(project_dir, connectors)
+                if stay_open:
+                    opened = await asyncio.to_thread(
+                        adapter.build_live_transport, project_dir, agent_model, agent_cli_path, connectors)
+                    stay_open = opened is not None
             # So com --mcp-config o Claude CLI espera o hub conectar; lendo o .mcp.json sozinho, ele
             # pode comecar sem get_thread/post_message quando a conexao demora.
             if not read_only and adapter.uses_claude_code and hub_mcp.is_file():
@@ -1419,7 +1433,9 @@ async def _dispatch(
                 turn_info["AGENT_HUB_IS_AGENT_REPLY"] = "1"
             if idle:
                 turn_info["AGENT_HUB_SOCIAL"] = "idle"
-            if not stay_open:
+            if opened:
+                opened.env_extras = {**opened.env_extras, "AGENT_HUB_THREAD_ID": str(thread_id)}
+            if opened or not stay_open:
                 env_extras.update(turn_info)
             # Carrega as ferramentas MCP direto, sem ToolSearch.
             if adapter.uses_claude_code:
@@ -1430,9 +1446,19 @@ async def _dispatch(
                 return notes + (_next_prompt(thread_id, talk, floor, social) if warm
                                 else _combined_prompt(thread_id, has_coding_phase, floor, social, talk))
 
-            live = (lambda stats: _run_live(
-                pool, agent_id, agent_code, thread_id, project_dir, broadcast,
-                transport=transport, words=words, turn_info=turn_info, stats=stats)) if stay_open else None
+            async def run_live(stats: dict[str, Any]) -> tuple[bytes, bytes]:
+                run = functools.partial(
+                    _run_live, pool, agent_id, agent_code, thread_id, project_dir, broadcast,
+                    words=words, turn_info=turn_info, stats=stats)
+                if opened is None:
+                    return await run(transport=transport)
+                return await _live_or_fresh(
+                    session_key, stats, run(transport=opened, agent_class=rpc_live.PROTOCOLS[opened.live_protocol]),
+                    functools.partial(
+                        _run_streaming, transport.command, str(project_dir), agent_code, thread_id, broadcast,
+                        asyncio.get_running_loop(), extra_env=transport.env_extras, stats=stats))
+
+            live = run_live if stay_open else None
             await _run_headless(
                 pool, agent_id, agent_code, thread_id, project_dir, broadcast,
                 prompt=prompt, transport=transport,
@@ -1692,6 +1718,7 @@ async def _run_live(
     pool: Database, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
     broadcast: BroadcastFn, *, transport: CLITransport, words: Callable[[str, bool], str],
     turn_info: dict[str, str], stats: dict[str, Any], timeout: int = RUN_TIMEOUT_SECONDS,
+    agent_class: type[live_agents.LiveAgent] = live_agents.LiveAgent,
 ) -> tuple[bytes, bytes]:
     """Entrega a mensagem ao agente aberto (ou abre um). words monta o texto a partir da conversa:
     inteira para quem acabou de abrir, so as mensagens novas para quem ja estava."""
@@ -1706,7 +1733,7 @@ async def _run_live(
             await broadcast({"event": "agent_status", "agent_code": agent_code, "thread_id": thread_id,
                              "text": "visualizando"})
             agent = await asyncio.to_thread(
-                live_agents.launch, key, sign, transport.command, project_dir, env)
+                live_agents.launch, key, sign, transport.command, project_dir, env, agent_class)
         handler = _StreamHandler(agent_code, thread_id, broadcast, loop)
         _running_procs[key] = agent.proc
         keep = finished = False
@@ -1738,8 +1765,29 @@ async def _run_live(
             break
         if attempt == 1:
             print(f"[{_ts()}] [live] {key}: processo terminou sem responder - reabrindo", flush=True)
-    stats.update(clock=handler.clock, warm=warm)
+    stats.update(clock=handler.clock, warm=warm, finished=finished)
     return handler.output(), b"".join(agent.stderr)
+
+
+async def _live_or_fresh(
+    key: str, stats: dict[str, Any], live: Awaitable[tuple[bytes, bytes]],
+    fresh: Callable[[], tuple[bytes, bytes]],
+) -> tuple[bytes, bytes]:
+    """Tenta com o agente aberto; se ele nem chegou a trabalhar, abre um so para esta mensagem."""
+    try:
+        result = await live
+        if key in _stopped or stats.get("finished") or stats["clock"].tool_calls:
+            return result
+        reason = result[1].decode("utf-8", "replace")[-300:] or "terminou sem responder"
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception as exc:
+        reason = repr(exc)
+        if key in _stopped:
+            return b"", b""
+    print(f"[{_ts()}] [live] {key}: nao deu para manter aberto ({reason}) - usando o modo comum", flush=True)
+    stats.clear()
+    return await asyncio.to_thread(fresh)
 
 
 async def _save_metrics(

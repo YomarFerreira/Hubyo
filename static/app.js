@@ -2450,8 +2450,6 @@ async function _loadModels(provider, currentModel) {
 }
 
 async function _syncProviderFields(provider, currentModel) {
-  // So o Claude Code (Anthropic e DeepSeek) carrega os conectores da conta.
-  el("a-connectors-row").classList.toggle("hidden", !["anthropic", "deepseek"].includes(provider || "anthropic"));
   await _loadModels(provider || "anthropic", currentModel);
 }
 
@@ -2471,6 +2469,7 @@ async function editAgent(code) {
   el("a-provider").value = a.provider || "anthropic";
   el("a-profile").value = a.profile_id != null ? String(a.profile_id) : "";
   el("a-connectors").checked = a.use_connectors !== false;
+  el("a-keep-open").checked = a.keep_open !== false;
   await _syncProviderFields(a.provider || "anthropic", a.model || "");
   showAgentForm();
 }
@@ -2530,6 +2529,7 @@ el("agent-form").addEventListener("submit", async (e) => {
       transport: null,
       model: _currentModelValue(),
       use_connectors: el("a-connectors").checked,
+      keep_open: el("a-keep-open").checked,
       profile_id: profileVal ? parseInt(profileVal) : null,
     }),
   });

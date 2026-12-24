@@ -1,0 +1,15 @@
+# Regras do Gemini nos agentes do Hubyo (opcao --policy).
+
+# O terminal do Gemini escreve em qualquer pasta. As ferramentas de edicao respeitam as pastas do agente.
+[[rule]]
+toolName = "run_shell_command"
+decision = "deny"
+priority = 999
+
+# O agente nao muda as proprias permissoes.
+[[rule]]
+toolName = ["write_file", "replace"]
+argsPattern = '\x00"file_path":"[^"]*(\.gemini|\.mcp\.json|\.agent_hub\.json)'
+decision = "deny"
+priority = 999
+denyMessage = "Os arquivos de configuracao do agente nao podem ser alterados."
