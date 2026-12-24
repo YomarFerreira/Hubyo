@@ -20,14 +20,25 @@ def _short(text: Any, limit: int = 60) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+# So conversar no chat: nao conta como trabalho nos detalhes tecnicos.
+CHAT_TOOLS = {"get_thread", "post_message", "react", "whoami", "get_inbox", "mark_read", "ToolSearch"}
+
+
+def tool_name(name: str) -> str:
+    """O nome da ferramenta sem o prefixo que cada CLI coloca."""
+    return re.split(r"__|(?<=agent-hub)_", name)[-1]
+
+
 def describe_tool(name: str, data: dict[str, Any]) -> str:
     """Frase curta em portugues para uma ferramenta; nomes dos tres CLIs."""
-    tool = re.split(r"__|(?<=agent-hub)_", name)[-1]
+    tool = tool_name(name)
     low = tool.lower()
     if low == "get_thread":
         return "lendo a conversa"
     if low == "post_message":
         return "enviando a mensagem"
+    if low == "react":
+        return "reagindo"
     if low == "whoami":
         return "conferindo quem é do time"
     if low in ("search_memory", "list_threads", "get_inbox"):

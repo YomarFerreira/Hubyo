@@ -247,7 +247,8 @@ Update(ChatMessagesService.cs) — +2/-2 linhas
 ```
 
 O `content` continua sendo a conversa; `technical_detail` é a prova/evidência técnica por
-trás dela.
+trás dela. No `content`, cite o arquivo só pelo nome; o caminho completo vai no detalhe. Os
+colegas também leem o `technical_detail`, então nada se perde quando um deles precisa agir.
 
 **Regra dura: `technical_detail` não é uma cópia extra, é o único lugar para o detalhe
 técnico.** Se você está prestes a escrever no `content` qualquer uma dessas coisas —

@@ -239,8 +239,9 @@ class CodexCliAdapter(CLIAdapter):
                 # Sem os nomes, ele gasta de 8 a 10 s procurando as ferramentas do chat; sem os campos
                 # obrigatorios, erra algumas vezes antes de conseguir postar.
                 "developer_instructions='No exec, chame direto tools.mcp__agent_hub__get_thread({thread_id}) e "
-                "tools.mcp__agent_hub__post_message({thread_id, content, msg_type, notify}), sem procurar em "
-                "ALL_TOOLS nem comentar antes. Em conversa comum, msg_type e note e notify e false. Para um "
+                "tools.mcp__agent_hub__post_message({thread_id, content, msg_type, notify, technical_detail}) e "
+                "tools.mcp__agent_hub__react({message_id, emoji}), sem procurar em "
+                "ALL_TOOLS nem comentar antes. Em conversa comum, msg_type e note, notify e false e technical_detail fica de fora. Para um "
                 "colega agir, inclua target_agent_code e notify true.'",
             ]
         return options, load(".agent_hub.json").get("write_dirs", [])

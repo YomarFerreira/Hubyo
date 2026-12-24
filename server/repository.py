@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import json
+
 from server.db import Database, search_terms
 
 MSG_TYPES = (
@@ -589,6 +591,17 @@ async def post_message(
     else:
         await pool.execute("UPDATE threads SET updated_at = now() WHERE id = ?1", thread_id)
     return _row(row)
+
+
+async def react(pool: Database, message_id: int, who: str, emoji: str | None) -> dict[str, Any]:
+    """Reacao de um agente (codigo) ou do humano (HUMAN): uma por pessoa; None tira."""
+    row = await pool.fetchrow(
+        "UPDATE messages SET metadata = json_patch(metadata, ?1) WHERE id = ?2 RETURNING id, thread_id, metadata",
+        json.dumps({"reactions": {who: emoji}}), message_id,
+    )
+    if row is None:
+        raise NotFoundError(f"Mensagem {message_id} nao encontrada")
+    return {"id": row["id"], "thread_id": row["thread_id"], "reactions": row["metadata"].get("reactions") or {}}
 
 
 async def update_message_content(pool: Database, msg_id: int, content: str) -> None:

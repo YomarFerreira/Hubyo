@@ -21,12 +21,13 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from dotenv import load_dotenv
 
 from server import agent_tests
 from server import autonomous_runner
+from server import conversation
 from server import idle_chat
 from server import live_agents
 from server import model_check
@@ -1324,6 +1325,20 @@ async def api_human_message(body: HumanMessageIn):
     tasks.append(asyncio.create_task(_start()))
 
     return {"thread_id": thread_id}
+
+
+class ReactionIn(BaseModel):
+    emoji: str | None = Field(default=None, max_length=8)   # None tira a reacao
+
+
+@app.post("/api/messages/{message_id}/reaction")
+async def api_react(message_id: int, body: ReactionIn):
+    try:
+        changed = await repo.react(await get_pool(), message_id, conversation.HUMAN, body.emoji or None)
+    except repo.NotFoundError as exc:
+        _handle_not_found(exc)
+    await manager.broadcast({"event": "message_reactions", **changed})
+    return changed
 
 
 class StopDispatchIn(BaseModel):

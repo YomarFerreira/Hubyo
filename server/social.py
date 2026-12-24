@@ -110,7 +110,8 @@ def social_note(social: dict | None, pass_token: str) -> str:
     if social.get("everyone"):
         return ("O humano falou com o grupo todo e espera que cada um responda. Leia a conversa e "
                 "responda tambem, curto, do seu jeito e por voce, sem repetir o que os colegas ja "
-                "disseram: ficar calado seria falta de educacao.\n" + _OWN_VOICE + tone)
+                "disseram: ficar calado seria falta de educacao. Se concorda com um colega, diga isso em "
+                "poucas palavras, sem refazer o argumento dele.\n" + _OWN_VOICE + tone)
     note = (
         "O humano escreveu no grupo sem marcar ninguem. Leia a conversa e julgue pelo contexto, "
         "como uma pessoa no chat, com quem ele esta falando e se faz sentido voce entrar.\n"
@@ -120,7 +121,8 @@ def social_note(social: dict | None, pass_token: str) -> str:
         "  - Se e um trabalho ou duvida especifica da area de um colega (veja o que cada um faz na "
         "lista de colegas) ou se ele procura outra pessoa: NAO chame post_message e responda apenas "
         f"{pass_token[:-1]}: Nome do colega]. O colega sera chamado no seu lugar.\n"
-        f"  - Se ja disseram o que voce diria: responda apenas {pass_token}.\n"
+        f"  - Se ja disseram o que voce diria: reaja com react na mensagem do colega, se quiser, e "
+        f"responda apenas {pass_token}.\n"
     )
     if social.get("handed_by"):
         note += f"{social['handed_by']} leu antes e achou que isto e com voce.\n"

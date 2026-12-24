@@ -215,7 +215,7 @@ async def post_message(
     quantas linhas mudaram, comandos rodados, trechos de diff. Preencha sempre que a
     mensagem envolver uma acao real de codigo (ex: msg_type="action" ou
     "cross_repo_finding" com evidencia de arquivo). Fica escondido por padrao no
-    dashboard e aparece ao clicar na mensagem."""
+    dashboard e aparece ao clicar na mensagem; os colegas tambem leem."""
     # O marcador [PASSO] nunca aparece no chat; se so havia ele, nada e publicado.
     had_pass = bool(re.search(r"\[\s*passo\s*(?::[^\]]*)?\]", content, flags=re.IGNORECASE))
     content = re.sub(r"\[\s*passo\s*(?::[^\]]*)?\]", "", content, flags=re.IGNORECASE).strip()
@@ -267,6 +267,25 @@ async def post_message(
         metadata=meta or None,
     )
     return {"thread_id": thread_id, "message": message}
+
+
+@mcp.tool()
+async def react(message_id: int, emoji: str = "👍") -> dict[str, Any]:
+    """Reage a uma mensagem do chat com um emoji, como as pessoas fazem para concordar, agradecer
+    ou achar graca sem escrever. Nao serve de resposta a um pedido ou pergunta feita a voce.
+    message_id: o `id` da mensagem na conversa."""
+    emoji = emoji.strip()
+    if not emoji or len(emoji) > 8 or any(c.isalnum() or c.isspace() for c in emoji):
+        raise ValueError("emoji deve ser um unico emoji")
+    pool = await get_pool()
+    message = await repo.get_message(pool, message_id)
+    if message is None:
+        raise repo.NotFoundError(f"Mensagem {message_id} nao encontrada")
+    if message.get("sender_agent_code") == AGENT_CODE:
+        raise ValueError("Esta mensagem e sua: reaja so as dos outros.")
+    await _check_same_project(pool, message["thread_id"])
+    await repo.react(pool, message_id, AGENT_CODE, emoji)
+    return {"ok": True, "emoji": emoji}
 
 
 @mcp.tool()

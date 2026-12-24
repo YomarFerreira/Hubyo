@@ -57,6 +57,23 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         await repo.upsert_agent(self.db, "API", "Ágata")   # sem informar, mantem
         self.assertIs((await repo.get_agent(self.db, "API"))["use_connectors"], False)
 
+    async def test_reactions_and_details_reach_colleagues(self):
+        from server import conversation
+        said = {"sender_type": "agent", "sender_agent_code": "API"}
+        await self.say("achei", **said, technical_detail="Login.cs linha 10")
+        m = await self.say("so papo", **said, technical_detail=conversation.AUTO_LOG + " Read", metadata={"acao": 1})
+        await asyncio.gather(repo.react(self.db, m["id"], "APP", "👍"), repo.react(self.db, m["id"], conversation.HUMAN, "😂"))
+        found, talk = (await conversation.read(self.db, self.thread))["mensagens"]
+        self.assertEqual(found["detalhe_tecnico"], "Login.cs linha 10")
+        self.assertNotIn("detalhe_tecnico", talk)
+        self.assertEqual(sorted(talk["reacoes"].values()), sorted(["👍", "😂"]))
+        self.assertEqual(talk["reacoes"]["Moreti"], "👍")
+        left = await repo.react(self.db, m["id"], "APP", None)
+        self.assertEqual(left["reactions"], {conversation.HUMAN: "😂"})
+        self.assertEqual((await repo.get_message(self.db, m["id"]))["metadata"]["acao"], 1)
+        with self.assertRaises(repo.NotFoundError):
+            await repo.react(self.db, 999, "APP", "👍")
+
     async def test_upgrades_old_database(self):
         self.assertIs((await repo.get_agent(self.db, "APP"))["keep_open"], True)
         await repo.upsert_agent(self.db, "APP", "Moreti", keep_open=False)

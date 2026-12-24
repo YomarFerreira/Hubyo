@@ -1183,6 +1183,15 @@ select.m-ok option:not([class*="m-"]) { color: var(--text); }
 .project-picker select:hover, .project-picker select:focus { border-color: var(--accent); outline: none; }
 
 /* ---- responder uma mensagem ---- */
+/* Reacoes: quem reagiu, ao lado do horario. */
+.msg-reactions { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: 8px; vertical-align: middle; }
+.reaction {
+  background: var(--tint); color: var(--muted); border: 1px solid var(--border); border-radius: 10px;
+  padding: 1px 7px; font: inherit; line-height: 1.4; cursor: pointer;
+}
+.reaction:hover, .reaction.mine { border-color: var(--accent); color: var(--text); }
+.reaction.add { border-color: transparent; background: none; padding: 1px 4px; filter: grayscale(1); opacity: 0; }
+.msg:hover .reaction.add, .reaction.add:focus-visible { opacity: .7; }
 .msg-reply-btn {
   margin-left: auto;
   background: none;

@@ -206,6 +206,10 @@ function renderMessage(msg) {
   if (hasDetail) _attachDetailToggle(div, msg.technical_detail);
 
   if (msg.id) {
+    const reactions = document.createElement("span");
+    reactions.className = "msg-reactions";
+    div.querySelector(".timestamp")?.appendChild(reactions);
+    _renderReactions(div, msg.id, msg.metadata?.reactions);
     const reply = document.createElement("button");
     reply.type = "button";
     reply.className = "msg-reply-btn";
@@ -235,6 +239,38 @@ function renderMessage(msg) {
   }
 
   return div;
+}
+
+// ----------------------------------------------------------------- reacoes --
+
+const _HUMAN_KEY = "__human__";
+const _DEFAULT_REACTION = "\u{1F44D}";
+
+// reactions: { codigo do agente ou _HUMAN_KEY: emoji }
+function _renderReactions(div, msgId, reactions) {
+  const box = div.querySelector(".msg-reactions");
+  if (!box) return;
+  const mine = reactions?.[_HUMAN_KEY];
+  const byEmoji = new Map();
+  Object.entries(reactions || {}).forEach(([who, emoji]) => {
+    byEmoji.set(emoji, [...(byEmoji.get(emoji) || []), who === _HUMAN_KEY ? "você" : agentDisplayName(who)]);
+  });
+  const chip = (emoji, label, title, cls) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `reaction ${cls}`;
+    b.textContent = label ? `${emoji} ${label}` : emoji;
+    b.title = title;
+    b.onclick = () => fetch(`/api/messages/${msgId}/reaction`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ emoji: mine === emoji ? null : emoji }),
+    });
+    return b;
+  };
+  box.replaceChildren(...[...byEmoji].map(([emoji, names]) =>
+    chip(emoji, names.join(", "), mine === emoji ? "Tirar a sua reação" : "Reagir também", mine === emoji ? "mine" : "")));
+  if (!byEmoji.has(_DEFAULT_REACTION)) box.append(chip(_DEFAULT_REACTION, "", "Reagir", "add"));
 }
 
 // --------------------------------------------------------------- responder --
@@ -895,6 +931,9 @@ function connectWs() {
     } else if (payload.event === "message_updated") {
       const div = document.querySelector(`[data-msg-id="${payload.id}"]`);
       if (div && payload.technical_detail) _injectDetailToggle(div, payload.technical_detail);
+    } else if (payload.event === "message_reactions") {
+      const div = document.querySelector(`.msg[data-msg-id="${payload.id}"]`);
+      if (div) _renderReactions(div, payload.id, payload.reactions);
     } else if (payload.event === "message_content_updated") {
       const div = document.querySelector(`[data-msg-id="${payload.id}"]`);
       if (div) {

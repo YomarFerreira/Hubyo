@@ -505,6 +505,22 @@ class Distributor(unittest.TestCase):
                          ["pensando", "pensando", "escrevendo", "executando dir", "pensando", "escrevendo", "enviando a mensagem", "pensando"])
         self.assertEqual([e["writing"] for e in sent if e["event"] == "agent_writing"], [True, False, True, False])
 
+    def test_details_only_when_there_was_work(self):
+        import json
+        def run(*names):
+            lines = []
+            for i, name in enumerate(names):
+                lines += [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": {"content": "OI", "file_path": "C:/x/Login.cs"}}]}},
+                          {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": f"saida de {name}"}]}}]
+            return "\n".join(map(json.dumps, lines)).encode()
+        chat = ("ToolSearch", "mcp__agent-hub__get_thread", "mcp_agent-hub_post_message", "mcp__agent-hub__react")
+        self.assertEqual(runner._extract_technical_log(run(*chat)), "")
+        log = runner._extract_technical_log(run("Read", *chat, "Bash"))
+        self.assertIn("[Read] C:/x/Login.cs", log)
+        self.assertIn("saida de Bash", log)
+        self.assertNotIn("OI", log.replace("[Bash] C:/x/Login.cs", ""))
+        self.assertEqual(runner._chat_calls(run(*chat), "react"), [{"content": "OI", "file_path": "C:/x/Login.cs"}])
+
     def test_interrupted_run_is_not_an_answer(self):
         self.assertFalse(runner.finished_well(b"^C"))
         self.assertFalse(runner.finished_well(b'{"type":"result","is_error":true,"result":"x"}'))

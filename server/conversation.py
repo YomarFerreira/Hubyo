@@ -9,6 +9,8 @@ from server import repository as repo
 from server.db import Database
 
 _SYSTEM = ("[execucao automatica]", "[hub]")
+AUTO_LOG = "[registro automático]"   # comeco do detalhe tecnico montado pelo hub
+HUMAN = "__human__"
 
 
 def _meta(m: dict) -> dict:
@@ -71,6 +73,14 @@ async def read(
         reply = _meta(m).get("reply_to")
         if isinstance(reply, dict):
             item["respondendo_a"] = {"id": reply.get("id"), "de": reply.get("de"), "trecho": reply.get("trecho")}
+        # O que o colega apurou no codigo; o registro automatico do hub e so para o humano.
+        detail = (m.get("technical_detail") or "").strip()
+        if recent and detail and not detail.startswith((AUTO_LOG, "[mcp_")):
+            item["detalhe_tecnico"] = detail[:2000] + (" [...]" if len(detail) > 2000 else "")
+        reactions = _meta(m).get("reactions")
+        if reactions:
+            item["reacoes"] = {human_name if who == HUMAN else agents.get(who, who): emoji
+                               for who, emoji in reactions.items()}
         out.append(item)
 
     return {

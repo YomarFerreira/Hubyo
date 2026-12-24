@@ -834,9 +834,14 @@ def _cli_error_events(stdout: bytes) -> str:
 
 def _post_message_calls(stdout: bytes) -> list[str]:
     """Textos que o agente mandou pela ferramenta post_message do hub nesta execucao."""
-    out: list[str] = []
+    return [str(data.get("content") or "") for data in _chat_calls(stdout, "post_message")]
+
+
+def _chat_calls(stdout: bytes, tool: str) -> list[dict]:
+    """O que o agente passou a cada chamada desta ferramenta do hub."""
+    out: list[dict] = []
     for line in stdout.decode("utf-8", errors="replace").splitlines():
-        if "post_message" not in line:
+        if tool not in line:
             continue
         try:
             ev = json.loads(line)
@@ -845,8 +850,8 @@ def _post_message_calls(stdout: bytes) -> list[str]:
         if not isinstance(ev, dict) or ev.get("type") != "assistant":
             continue
         for block in (ev.get("message") or {}).get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use" and str(block.get("name", "")).endswith("post_message"):
-                out.append(str((block.get("input") or {}).get("content") or ""))
+            if isinstance(block, dict) and block.get("type") == "tool_use" and activity.tool_name(str(block.get("name", ""))) == tool:
+                out.append(block.get("input") or {})
     return out
 
 
@@ -980,6 +985,8 @@ def _floor_note(floor: dict | None) -> str:
         f"  - Se voce tem algo NOVO e relevante (outra visao, correcao, info do seu projeto): "
         f"responda curto, reagindo ao que eles disseram, sem repetir.\n"
         f"  - Se for so cumprimento/conversa social: um oi curto seu e natural.\n"
+        f"  - Se so concorda: reaja com react na mensagem do colega, NAO chame post_message e "
+        f"responda apenas {PASS_TOKEN} como texto final.\n"
         f"  - Se nao tem nada a acrescentar: NAO chame post_message. Responda apenas "
         f"{PASS_TOKEN} como texto final. Ficar quieto e melhor do que repetir.\n\n"
     )
@@ -1140,12 +1147,15 @@ _GROUP_CHAT_RULES = (
     "  - Responda na medida da mensagem. Cumprimento ou papo social: UMA frase curta "
     "(ate ~15 palavras), como no WhatsApp. Pergunta simples, sim/nao ou 'opiniao rapida': "
     "1 a 3 frases. Assunto tecnico: comece pela conclusao e traga so o essencial (alvo: ate "
-    "~100 palavras); detalhes, listas e caminhos de arquivo so se pedirem ou se forem "
-    "indispensaveis. Pessoas num chat nao mandam relatorio.\n"
+    "~100 palavras), citando arquivos so pelo nome. Pessoas num chat nao mandam relatorio: a "
+    "evidencia completa (caminhos, linhas, diffs, comandos) vai no parametro technical_detail, "
+    "que o humano abre com um clique e os colegas tambem leem. Se pedirem o detalhe, mostre no texto.\n"
     "  - Fale com quem falou com voce, no tom de colega. Sem cabecalhos, listas ou negrito "
     "em conversa casual.\n"
     "  - Se outro colega ja disse algo, nao repita: concorde em poucas palavras, complemente "
-    "ou discorde com motivo.\n"
+    "ou discorde com motivo. Para so concordar, agradecer ou rir, pode reagir: react(message_id, "
+    "emoji); se for so isso, termine com [PASSO]. Pedido, pergunta ou opiniao que esperam de voce "
+    "se responde com palavras.\n"
     "  - Fale so por voce: nao responda no lugar de um colega, nem afirme que ele respondeu, esta "
     "pronto ou o que esta fazendo sem ter lido isso na thread. Se perguntarem por ele, chame-o.\n"
     "  - Voce nao e plantonista: nada de 'time a postos' ou 'e so mandar a demanda'. Em papo "
@@ -1964,10 +1974,16 @@ async def _run_headless(
         "SELECT id FROM messages WHERE sender_agent_id = ?1 AND created_at > ?2 AND thread_id = ?3",
         agent_id, start_ts, thread_id,
     )
+    reacted = _chat_calls(stdout, "react") if transport.stream_json else []
+    for call in reacted:
+        message = await repo.get_message(pool, call.get("message_id"))
+        if message:
+            await broadcast({"event": "message_reactions", "id": message["id"], "thread_id": message["thread_id"],
+                             "reactions": (message.get("metadata") or {}).get("reactions") or {}})
 
     # Chamou post_message (ex: so [PASSO], descartado pelo MCP): nao publica o texto final.
     posted_texts = _post_message_calls(stdout) if transport.stream_json else []
-    if not agent_messages and (posted_texts or is_pass(summary)):
+    if not agent_messages and (posted_texts or reacted or is_pass(summary)):
         _register_pass(agent_code, thread_id, summary, *posted_texts)
     elif not agent_messages and _quiet.get():
         print(f"[{_ts()}] [idle] {agent_code} thread={thread_id}: nada publicado", flush=True)
@@ -2043,11 +2059,14 @@ def _extract_technical_log(stdout: bytes) -> str:
     """Monta um log tecnico legivel a partir do stream-json capturado durante a execucao
     headless: cada tool_use com seu argumento principal, o resultado (truncado) e os
     blocos de texto do assistente (onde aparecem analises e diffs). Armazenado em
-    technical_detail das mensagens postadas pelo agente nessa execucao."""
+    technical_detail das mensagens postadas pelo agente nessa execucao. Vazio se ele so
+    conversou: o log apenas repetiria a mensagem."""
     text = stdout.decode("utf-8", errors="replace")
     parts: list[str] = []
+    worked = False
     # mapa tool_use_id -> nome, para correlacionar com o tool_result correspondente
     pending_tools: dict[str, str] = {}
+    chat: set[str] = set()
 
     for raw_line in text.splitlines():
         raw_line = raw_line.strip()
@@ -2066,6 +2085,10 @@ def _extract_technical_log(stdout: bytes) -> str:
                 if btype == "tool_use":
                     name = block.get("name", "?")
                     tool_id = block.get("id", "")
+                    if activity.tool_name(name) in activity.CHAT_TOOLS:
+                        chat.add(tool_id)
+                        continue
+                    worked = True
                     inp = block.get("input", {})
                     primary = next(
                         (str(inp[k]) for k in ("path", "file_path", "command", "pattern", "query", "content") if k in inp),
@@ -2084,6 +2107,8 @@ def _extract_technical_log(stdout: bytes) -> str:
                 if block.get("type") != "tool_result":
                     continue
                 tool_id = block.get("tool_use_id", "")
+                if tool_id in chat:
+                    continue
                 tool_name = pending_tools.pop(tool_id, "?")
                 content = block.get("content", "")
                 if isinstance(content, list):
@@ -2100,7 +2125,9 @@ def _extract_technical_log(stdout: bytes) -> str:
                         preview += f"\n… ({len(result_text.splitlines())} linhas no total)"
                     parts.append(f"  ↳ {preview}")
 
-    return "\n\n".join(p for p in parts if p).strip()
+    if not worked:
+        return ""
+    return "\n\n".join([conversation.AUTO_LOG, *(p for p in parts if p)]).strip()
 
 
 def _extract_summary(stdout: bytes, stderr: bytes, *, stream_json: bool = True) -> str:
