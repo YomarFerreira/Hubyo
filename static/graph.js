@@ -8,10 +8,18 @@
   const panel = document.getElementById("graph-panel");
 
   const HL = "#8b6cff";          // roxo do destaque (vizinhos do no sob o mouse)
-  const THREAD = "#9aa0b4";
-  const THREAD_DONE = "#5d6275";
-  const EDGE = "rgba(150,156,180,0.16)";
-  const EDGE_CAT = "rgba(150,156,180,0.07)";
+  const C = {};                  // cores do tema atual, de styles.css
+  function readColors() {
+    const css = getComputedStyle(document.documentElement);
+    for (const name of ["thread", "done", "label", "edge", "edge-cat"]) C[name] = css.getPropertyValue(`--graph-${name}`).trim();
+    C.text = css.getPropertyValue("--text").trim();
+    C.light = document.documentElement.dataset.theme === "light";
+  }
+  readColors();
+  window.addEventListener("themechange", () => { readColors(); draw(); });
+
+  // Mesma regra de .who em styles.css: cor clara demais escurece no tema claro.
+  const ink = (color) => (C.light ? `oklch(from ${color} min(l, .48) c h)` : color);
 
   let nodes = [];                // {id, kind, label, threadId, r, color, x, y, vx, vy, fixed}
   let edges = [];                // {s, t, w, cat}
@@ -214,7 +222,7 @@
     edges.forEach((e) => {
       const a = byId.get(e.s), b = byId.get(e.t);
       const lit = focus && (e.s === focus.id || e.t === focus.id);
-      ctx.strokeStyle = lit ? HL : e.cat ? EDGE_CAT : EDGE;
+      ctx.strokeStyle = lit ? HL : e.cat ? C["edge-cat"] : C.edge;
       ctx.globalAlpha = focus && !lit ? 0.35 : 1;
       ctx.lineWidth = (lit ? 1.4 : e.cat ? 0.6 : Math.min(2.2, 0.5 + Math.log2(e.w) * 0.35)) / view.k;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
@@ -226,15 +234,17 @@
       const isFocus = focus && p.id === focus.id;
       const isNear = near && near.has(p.id);
       const dim = focus && !isFocus && !isNear;
-      let fill = p.kind === "thread" ? (p.status === "open" ? THREAD : THREAD_DONE) : p.color;
+      let fill = p.kind === "thread" ? (p.status === "open" ? C.thread : C.done) : ink(p.color);
       if (isFocus && p.kind === "thread") fill = HL;
       ctx.globalAlpha = dim ? 0.25 : 1;
 
       if (act.agents.has(p.id) || act.threads.has(p.id)) {
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.r + 3 + pulse * 4, 0, Math.PI * 2);
-        ctx.fillStyle = (p.kind === "thread" ? HL : p.color) + "33";
+        ctx.fillStyle = p.kind === "thread" ? HL : ink(p.color);
+        ctx.globalAlpha *= 0.2;
         ctx.fill();
+        ctx.globalAlpha = dim ? 0.25 : 1;
       }
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
@@ -242,7 +252,7 @@
       ctx.fill();
       if (p.id === activeThread) {
         ctx.lineWidth = 2 / view.k;
-        ctx.strokeStyle = "#e6e8f0";
+        ctx.strokeStyle = C.text;
         ctx.stroke();
       }
     });
@@ -259,7 +269,7 @@
       const size = (p.kind === "thread" ? 10 : 11.5) / view.k;
       ctx.font = `${p.kind === "thread" ? 400 : 600} ${size}px system-ui, sans-serif`;
       ctx.globalAlpha = dim ? 0.25 : isFocus ? 1 : 0.8;
-      ctx.fillStyle = p.kind === "thread" ? "#c9cddb" : p.color;
+      ctx.fillStyle = p.kind === "thread" ? C.label : ink(p.color);
       let label = p.label || "";
       if (p.kind === "thread" && !isFocus && label.length > 28) label = label.slice(0, 27) + "…";
       ctx.fillText(label, p.x, p.y + p.r + 3 / view.k);

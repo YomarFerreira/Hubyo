@@ -168,7 +168,8 @@ function renderMessage(msg) {
   const color = isHuman ? state.humanProfile.color : agentColor(msg.sender_agent_code);
   const hasDetail = !!(msg.technical_detail && msg.technical_detail.trim());
   div.className = `msg ${isHuman ? "from-human" : "from-agent"}`;
-  div.style.borderColor = color;
+  div.classList.add("who");
+  div.style.setProperty("--who", color);
   if (msg.id) div.dataset.msgId = String(msg.id);
 
   const allTargets = msg.metadata && msg.metadata.all_targets;
@@ -186,7 +187,7 @@ function renderMessage(msg) {
     : "";
   div.innerHTML = `
     <div class="msg-head">
-      <span class="sender" style="color:${esc(color)}">${esc(senderLabel(msg))}</span>
+      <span class="sender">${esc(senderLabel(msg))}</span>
       <span class="badge">${esc(msg.msg_type)}</span>
       <span class="target">${esc(target)}</span>
       ${hasDetail ? '<button type="button" class="detail-toggle">detalhes técnicos ▾</button>' : ""}
@@ -238,7 +239,8 @@ function startReply(msg, color) {
   const text = String(msg.content || "").replace(/\s+/g, " ").trim();
   state.replyTo = { id: msg.id, author: senderLabel(msg), color, text };
   el("reply-quote-author").textContent = state.replyTo.author;
-  el("reply-quote-author").style.color = color;
+  el("reply-quote-author").classList.add("who");
+  el("reply-quote-author").style.setProperty("--who", color);
   el("reply-quote-text").textContent = text.length > 160 ? text.slice(0, 160) + "…" : text;
   el("reply-quote").style.borderLeftColor = color;
   el("reply-quote").classList.remove("hidden");
@@ -607,7 +609,7 @@ function _renderActiveAgents() {
     item.className = "active-agent-item";
     item.title = `Ir para: ${title}`;
     item.innerHTML = `
-      <span class="active-agent-dot" style="background:${esc(agentColor(code))}"></span>
+      <span class="active-agent-dot who" style="--who:${esc(agentColor(code))};background:var(--ink)"></span>
       <span class="active-agent-info">
         <span class="active-agent-name">${esc(agentDisplayName(code))}</span>
         <span class="active-agent-where">em ${esc(title)}</span>
@@ -635,10 +637,11 @@ function showTyping(agentCode, threadId) {
 
   const div = document.createElement("div");
   div.className = "msg from-agent typing-msg";
-  div.style.borderColor = color;
+  div.classList.add("who");
+  div.style.setProperty("--who", color);
   div.dataset.threadId = String(threadId);
   div.innerHTML = `
-    <div class="msg-head"><span class="sender" style="color:${esc(color)}">${esc(agentDisplayName(agentCode))}</span></div>
+    <div class="msg-head"><span class="sender">${esc(agentDisplayName(agentCode))}</span></div>
     <div class="typing-indicator"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
     <div class="agent-activity-log"></div>
   `;
@@ -712,11 +715,12 @@ function showSession(agentCode, threadId) {
   div.className = "msg from-agent session-activity-msg";
   div.classList.toggle("reading", !_writing.has(key));
   div.classList.toggle("thinking", _status.get(key)?.text === "pensando");
-  div.style.borderColor = color;
+  div.classList.add("who");
+  div.style.setProperty("--who", color);
   div.dataset.threadId = String(threadId);
   div.innerHTML = `
     <div class="msg-head">
-      <span class="sender" style="color:${esc(color)}">${esc(agentDisplayName(agentCode))}</span>
+      <span class="sender">${esc(agentDisplayName(agentCode))}</span>
       <span class="reading-badge">${_EYE_SVG}${_THOUGHT_SVG}</span>
       <span class="session-working-badge"><span class="session-dots"><span></span><span></span><span></span></span></span>
       <span class="agent-status" data-status-key="${esc(key)}">${esc(_statusText(key))}</span>
