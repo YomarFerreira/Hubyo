@@ -803,6 +803,8 @@ select {
 }
 #config-modal .modal-header button { cursor: pointer; }
 #config-modal .modal-header .project-picker { margin: 0 12px 0 auto; }
+/* O projeto so importa nas abas do grupo. Invisivel, e nao removido, para o topo nao mudar de altura. */
+#config-modal:not(:has(.tab-group .tab-btn.active)) .project-picker { visibility: hidden; }
 #config-modal .modal-header select { padding: 5px 10px; min-width: 160px; font-size: 13px; font-weight: 500; }
 #config-modal .modal-content.floating { position: fixed; }
 #config-modal form, #agent-test, #at-area-result, #at-context-status, #at-stop-status { scroll-margin: 72px 0 20px; }
@@ -814,6 +816,7 @@ select {
   border-bottom: 2px solid transparent;
 }
 .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+.tab-group { display: flex; gap: 8px; padding: 0 8px; border-radius: 8px 8px 0 0; background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .tab-panel { display: none; }
 .tab-panel.active { display: block; }
 
@@ -822,6 +825,8 @@ select {
   text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border);
 }
 .cfg-table th { color: var(--muted); font-weight: 500; }
+.cfg-table tr.current { background: var(--selected); box-shadow: inset 3px 0 0 var(--accent); }
+.tag-current { margin-left: 8px; color: var(--accent); font-size: 11px; }
 
 .color-swatch {
   display: inline-block;

@@ -2318,7 +2318,7 @@ function renderConfigTables() {
         const modelLabel = a.model ? esc(a.model) : '<span style="color:var(--muted)">Padrão</span>';
         return `<tr>
         <td><span class="color-swatch" style="background:${esc(a.color || "#6c8bff")}"></span></td>
-        <td>${esc(a.code)}</td><td>${esc(a.display_name)}${linked.has(a.code) ? "" : ' <span class="tag-unlinked" title="Vincule a uma camada em Agentes x Camadas x Acesso">sem projeto</span>'}</td>
+        <td>${esc(a.code)}</td><td>${esc(a.display_name)}${linked.has(a.code) ? "" : ' <span class="tag-unlinked" title="Vincule a uma camada em Permissões">sem projeto</span>'}</td>
         <td>${providerCell}</td>
         <td>${modelLabel}</td>
         <td>${a.profile_name ? esc(a.profile_name) : '<span style="color:var(--muted)">—</span>'}</td>
@@ -2543,10 +2543,9 @@ let _editingHubProjectId = null;
 
 function renderHubProjectsTable() {
   el("hub-projects-table-body").innerHTML = state.hubProjects
-    .filter((p) => state.projectId == null || p.id === state.projectId)
     .map(
-      (p) => `<tr>
-        <td>${esc(p.name)}</td><td>${esc(p.description || "")}</td>
+      (p) => `<tr${p.id === state.projectId ? ' class="current" aria-current="true"' : ""}>
+        <td>${esc(p.name)}${p.id === state.projectId ? '<span class="tag-current">em uso</span>' : ""}</td><td>${esc(p.description || "")}</td>
         <td>${p.layers}</td><td>${p.threads}</td>
         <td class="row-actions">
           <button type="button" class="btn-small" data-action="edit" data-id="${p.id}">Editar</button>
@@ -2592,8 +2591,9 @@ el("hub-projects-table-body").addEventListener("click", async (e) => {
     alert(err.detail || "Não foi possível excluir o projeto.");
     return;
   }
+  const wasCurrent = p.id === state.projectId;
   await loadConfig();
-  if (state.projectId != null) await switchProject(state.projectId);
+  if (wasCurrent && state.projectId != null) await switchProject(state.projectId);
 });
 
 el("hub-project-form").addEventListener("submit", async (e) => {

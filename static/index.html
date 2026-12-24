@@ -133,7 +133,7 @@
     <div class="modal-content">
       <div class="modal-header">
         <h2>Configurações</h2>
-        <label class="project-picker" title="Mesmo filtro da página principal: Projetos, Camadas, Agentes e Acessos mostram só este projeto">
+        <label class="project-picker" title="Mesmo projeto da página principal: Camadas, Agentes e Permissões mostram só ele">
           <span>Projeto</span>
           <select id="config-project-select"></select>
         </label>
@@ -142,9 +142,11 @@
       <div class="tabs">
         <button class="tab-btn active" data-tab="tab-projects">Projetos</button>
         <button class="tab-btn" data-tab="tab-profiles">Perfis</button>
-        <button class="tab-btn" data-tab="tab-layers">Camadas</button>
-        <button class="tab-btn" data-tab="tab-agents">Agentes</button>
-        <button class="tab-btn" data-tab="tab-access">Agentes x Camadas x Acesso</button>
+        <div class="tab-group" title="Mostram só o projeto escolhido acima">
+          <button class="tab-btn" data-tab="tab-layers">Camadas</button>
+          <button class="tab-btn" data-tab="tab-agents">Agentes</button>
+          <button class="tab-btn" data-tab="tab-access">Permissões</button>
+        </div>
         <button class="tab-btn" data-tab="tab-human">Usuário</button>
         <button class="tab-btn" data-tab="tab-providers">Provedores de IA</button>
         <button class="tab-btn" data-tab="tab-sistema">Sistema</button>

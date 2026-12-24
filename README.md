@@ -181,13 +181,13 @@ Tudo é feito em **⚙ Configurações**, sem editar arquivos. A janela pode ser
 2. **Perfis** (opcional): personalidades e especialidades reutilizáveis.
 3. **Camadas:** escolha o projeto e cadastre cada parte com o **caminho absoluto** da pasta (ex: *API* em `C:\code\loja-api`).
 4. **Agentes:** nome, cor, provedor, modelo e perfil de cada um.
-5. **Agentes x Camadas x Acesso:** escolha agente, camada e o tipo de acesso.
+5. **Permissões:** escolha agente, camada e o tipo de acesso.
    - **Escrita** na camada que o agente vai desenvolver.
    - **Leitura** nas camadas dos colegas, para ele poder diagnosticar.
    - Um **coordenador** (Product Owner) normalmente tem só Leitura.
 6. **Usuário:** seu nome e sua cor no chat.
 
-Projetos, Camadas, Agentes e Acessos mostram só o projeto escolhido no topo; dá para trocar ali mesmo, no cabeçalho da janela. Agente ainda sem vínculo aparece em todos, marcado como *sem projeto*.
+A aba Projetos lista todos e marca o que está *em uso* na página principal. Camadas, Agentes e Permissões, com fundo destacado, mostram só o projeto escolhido no topo; nelas dá para trocar ali mesmo, no cabeçalho da janela. Agente ainda sem vínculo aparece em todos, marcado como *sem projeto*.
 
 **Testar** (na lista de agentes): confere se o agente reconhece o que é da área dele, com dicas do que detalhar no perfil, e se entende um pedido para parar. No **Teste de interrupção da atividade**, a linha define o quão explícito o pedido precisa ser. São dois testes com botões separados; cada um gasta tokens e não escreve no chat.
 
