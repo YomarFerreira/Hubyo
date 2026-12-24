@@ -488,6 +488,23 @@ class Distributor(unittest.TestCase):
         claude = '{"type":"result","subtype":"success","result":"oi"}'
         self.assertEqual(cli_events.translate(claude), claude)
 
+    def test_codex_shows_thinking_and_writing(self):
+        import json
+        item = lambda when, **i: {"type": f"item.{when}", "item": i}
+        post = {"id": "p", "type": "mcp_tool_call", "server": "agent-hub", "tool": "post_message", "arguments": {}}
+        events = [{"type": "turn.started"}, item("started", id="r", type="reasoning"), item("completed", id="r", type="reasoning"),
+                  item("started", id="c", type="command_execution", command="dir"), item("completed", id="c", type="command_execution", command="dir"),
+                  item("completed", id="r2", type="reasoning"), item("started", **post), item("completed", **post),
+                  item("completed", id="r3", type="reasoning"), {"type": "turn.completed"}]
+        handler = runner._StreamHandler("X", 1, None, None)
+        sent = []
+        handler._send = sent.append
+        for event in events:
+            handler.feed(json.dumps(event).encode())
+        self.assertEqual([e["text"] for e in sent if e["event"] == "agent_status"],
+                         ["pensando", "pensando", "escrevendo", "executando dir", "pensando", "escrevendo", "enviando a mensagem", "pensando"])
+        self.assertEqual([e["writing"] for e in sent if e["event"] == "agent_writing"], [True, False, True, False])
+
     def test_interrupted_run_is_not_an_answer(self):
         self.assertFalse(runner.finished_well(b"^C"))
         self.assertFalse(runner.finished_well(b'{"type":"result","is_error":true,"result":"x"}'))

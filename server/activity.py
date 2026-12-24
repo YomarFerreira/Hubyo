@@ -69,6 +69,7 @@ class RunClock:
         if self.ready_s is None:
             self.ready_s = now
             status = "pensando"
+        status = {"thinking": "pensando", "writing": "escrevendo"}.get(event.get("subtype"), status)
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         for block in content if isinstance(content, list) else []:

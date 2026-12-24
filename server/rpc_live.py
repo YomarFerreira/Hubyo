@@ -103,6 +103,7 @@ class RpcLive(LiveAgent):
                 return False
         try:
             ident = self._ask(text)
+            tell({"type": "turn.started"})
             while (event := self._next(deadline)) is not None:
                 finished = self._on_event(event, ident, tell)
                 if finished is not None:
@@ -115,7 +116,7 @@ class RpcLive(LiveAgent):
 class CodexLive(RpcLive):
     # Nomes do app-server -> nomes do `codex exec --json`.
     _items = {"agentMessage": "agent_message", "mcpToolCall": "mcp_tool_call", "webSearch": "web_search",
-              "commandExecution": "command_execution", "fileChange": "file_change"}
+              "commandExecution": "command_execution", "fileChange": "file_change", "reasoning": "reasoning"}
 
     def _open_session(self, workspace: Path) -> str:
         self._call("initialize", {"clientInfo": {"name": "hubyo", "title": "Hubyo", "version": "1"}})

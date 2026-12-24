@@ -21,6 +21,7 @@ class EventTranslator:
         self.translated = False       # a saida e de um CLI que precisou de traducao
         self._text: list[str] = []    # o que o modelo disse depois da ultima ferramenta
         self._open: set[str] = set()  # ferramentas iniciadas e ainda sem resultado
+        self._posted = False          # ja mandou mensagem ao chat
 
     def feed(self, line: str) -> list[str]:
         try:
@@ -45,6 +46,8 @@ class EventTranslator:
         return [json.dumps(e, ensure_ascii=False, separators=(",", ":")) for e in out]
 
     def _codex(self, kind: str, event: dict) -> list[dict]:
+        if kind == "turn.started":
+            return [_phase("thinking")]
         if kind == "turn.completed":
             return self._finish()
         if kind == "turn.failed":
@@ -53,6 +56,10 @@ class EventTranslator:
         what, ident, done = item.get("type"), str(item.get("id")), kind == "item.completed"
         if what == "agent_message":
             return self._say(item.get("text") or "", whole=True) if done else []
+        if what == "reasoning":   # terminou de pensar: comeca a escrever a mensagem
+            if not done:
+                return [_phase("thinking")]
+            return [] if self._posted else [_phase("writing")]
         if what == "mcp_tool_call":
             name = f"mcp__{item.get('server')}__{item.get('tool')}"
             data, answer = item.get("arguments") or {}, item.get("error") or item.get("result")
@@ -64,7 +71,7 @@ class EventTranslator:
         elif what == "web_search":
             name, data, answer = "WebSearch", {"query": item.get("query")}, None
         else:
-            return []   # raciocinio, lista de tarefas, avisos
+            return []   # lista de tarefas, avisos
         out = [] if ident in self._open else self._start_tool(ident, name, data)
         return out + (self._end_tool(ident, _result_text(answer)) if done else [])
 
@@ -91,6 +98,7 @@ class EventTranslator:
     def _start_tool(self, ident: Any, name: str, data: dict) -> list[dict]:
         self._text = []
         self._open.add(ident)
+        self._posted = self._posted or name.endswith("post_message")
         return [_assistant({"type": "tool_use", "id": ident, "name": name, "input": data})]
 
     def _end_tool(self, ident: Any, text: str) -> list[dict]:
@@ -107,14 +115,19 @@ def _assistant(block: dict) -> dict:
     return {"type": "assistant", "message": {"content": [block]}}
 
 
+def _phase(name: str) -> dict:
+    """thinking ou writing: so para mostrar no chat."""
+    return {"type": "system", "subtype": name}
+
+
 def translate(text: str) -> str:
     translator = EventTranslator()
     return "\n".join(out for line in text.splitlines() for out in translator.feed(line))
 
 
 class WritingWatch:
-    """Codex e Gemini nao avisam quando comecam a escrever, so quando a mensagem esta pronta.
-    Conta como escrever o intervalo entre ler a conversa e publicar, se nada mais for usado."""
+    """Codex e Gemini so mostram a mensagem quando ela esta pronta. Conta como escrever o tempo
+    entre terminar de pensar (o Codex avisa) ou ler a conversa e publicar, se nada mais for usado."""
 
     def __init__(self) -> None:
         self._names: dict[Any, str] = {}
@@ -122,7 +135,7 @@ class WritingWatch:
     def feed(self, line: str) -> bool | None:
         """True: escrevendo. False: fazendo outra coisa ou ja publicou. None: nada mudou."""
         event = json.loads(line)
-        change = None
+        change = {"thinking": False, "writing": True}.get(event.get("subtype"))
         for block in (event.get("message") or {}).get("content") or []:
             if block.get("type") == "tool_use":
                 self._names[block.get("id")] = block["name"]
