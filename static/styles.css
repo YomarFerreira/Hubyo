@@ -352,9 +352,13 @@ body.resizing { user-select: none; }
   align-items: center;
   gap: 10px;
 }
-.chat-header #chat-title { flex: 1; }
+.chat-header #chat-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-header button { height: 21px; }
 
 .btn-curate {
+  display: inline-grid;
+  align-items: center;
+  line-height: 1;
   background: none;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -364,6 +368,11 @@ body.resizing { user-select: none; }
   cursor: pointer;
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
+/* Ajustar e Concluir ocupam o mesmo lugar: o botao nao muda de tamanho */
+.btn-curate > span { grid-area: 1 / 1; display: flex; align-items: center; justify-content: center; gap: 5px; }
+.btn-curate.active .when-off, .btn-curate:not(.active) .when-on { visibility: hidden; }
+.btn-text { position: relative; top: 1px; }   /* a letra fica 1px acima do centro da linha */
+.btn-curate svg, .btn-curate-delete svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
 .btn-curate:hover, .btn-curate.active {
   color: var(--curate);
   border-color: var(--curate);
@@ -399,21 +408,11 @@ body.resizing { user-select: none; }
 .curation-mode .msg-curate-edit { display: inline-block; }
 .msg-curate-edit:hover { color: var(--accent); border-color: var(--accent); }
 
-/* Barra flutuante de curação */
-.curate-bar {
-  position: sticky;
-  bottom: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 16px;
-  background: var(--panel-2);
-  border-top: 1px solid color-mix(in srgb, var(--curate) 40%, transparent);
-  font-size: 12px;
-  color: var(--muted);
-}
+/* Selecao de mensagens, no topo da conversa, ao lado do Ajustar */
+.curate-bar { display: flex; align-items: center; gap: 10px; flex: none; font-size: 11px; white-space: nowrap; }
 .curate-bar.hidden { display: none; }
-.curate-bar-count { flex: 1; color: var(--curate); font-weight: 600; }
+.curate-bar-count { color: var(--text); font-weight: 300; }
+.btn-curate-delete { display: inline-flex; align-items: center; gap: 5px; line-height: 1; }
 .btn-curate-delete {
   background: none;
   border: 1px solid var(--danger);
@@ -424,17 +423,8 @@ body.resizing { user-select: none; }
   cursor: pointer;
   transition: background 0.15s;
 }
-.btn-curate-delete:hover { background: rgba(255, 107, 107, 0.12); }
-.btn-curate-close {
-  background: none;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 3px 10px;
-  font-size: 11px;
-  color: var(--muted);
-  cursor: pointer;
-}
-.btn-curate-close:hover { color: var(--text); border-color: var(--muted); }
+.btn-curate-delete:hover:not(:disabled) { background: rgba(255, 107, 107, 0.12); }
+.btn-curate-delete:disabled { opacity: .4; cursor: default; }
 
 /* Inline edit de curadoria */
 .curate-inline-wrap { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }

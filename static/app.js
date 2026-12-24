@@ -342,31 +342,34 @@ function _updateCurateBar() {
   const count = state.curationSelected.size;
   const countEl = bar.querySelector(".curate-bar-count");
   const delBtn = bar.querySelector(".btn-curate-delete");
-  if (countEl) countEl.textContent = count > 0 ? `${count} selecionada${count > 1 ? "s" : ""}` : "Nenhuma selecionada";
+  if (countEl) countEl.textContent = count > 0 ? `${count} ${count > 1 ? "mensagens selecionadas" : "mensagem selecionada"}` : "Nenhuma mensagem selecionada";
   if (delBtn) delBtn.disabled = count === 0;
 }
 
 function _enterCurationMode() {
+  const tl = el("timeline");
+  const atEnd = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 40;
   state.curationMode = true;
   state.curationSelected.clear();
   el("timeline").classList.add("curation-mode");
-  el("btn-curate").classList.add("active");
-  // Barra flutuante
+  el("btn-curate").classList.add("active");   // o botao vira Concluir
+  el("btn-curate").title = "Concluir o ajuste da conversa";
+  // Barra de selecao
   let bar = el("curate-bar");
   if (!bar) {
     bar = document.createElement("div");
     bar.id = "curate-bar";
     bar.className = "curate-bar";
     bar.innerHTML = `
-      <span class="curate-bar-count">Nenhuma selecionada</span>
-      <button type="button" class="btn-curate-delete" disabled>&#128465; Excluir selecionadas</button>
-      <button type="button" class="btn-curate-close">Concluir</button>
+      <span class="curate-bar-count">Nenhuma mensagem selecionada</span>
+      <button type="button" class="btn-curate-delete" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M9 6.5V4h6v2.5M6 6.5l1 13.5h10l1-13.5" /></svg><span class="btn-text">Excluir selecionadas</span></button>
     `;
     bar.querySelector(".btn-curate-delete").onclick = _curationDeleteSelected;
-    bar.querySelector(".btn-curate-close").onclick = _exitCurationMode;
-    el("timeline").after(bar);
+    el("btn-curate").before(bar);
   }
   bar.classList.remove("hidden");
+  _updateCurateBar();
+  if (atEnd) tl.scrollTop = tl.scrollHeight;   // as caixas de selecao estreitam o texto: a ultima mensagem continua a vista
 }
 
 function _exitCurationMode() {
@@ -374,6 +377,7 @@ function _exitCurationMode() {
   state.curationSelected.clear();
   el("timeline").classList.remove("curation-mode");
   el("btn-curate").classList.remove("active");
+  el("btn-curate").title = "Ajustar conversa: selecionar ou editar mensagens";
   document.querySelectorAll(".msg.curate-selected").forEach((d) => d.classList.remove("curate-selected"));
   document.querySelectorAll(".msg-curate-check").forEach((c) => { c.checked = false; });
   const bar = el("curate-bar");
