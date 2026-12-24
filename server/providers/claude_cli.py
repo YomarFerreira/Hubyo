@@ -193,7 +193,7 @@ class ClaudeCliAdapter(CLIAdapter):
         except Exception:
             return []
 
-    def auth_status(self) -> dict:
+    def auth_status(self, cli_path: str | None = None) -> dict:
         token = read_claude_oauth_token()
         api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         has_key = bool(token or api_key)

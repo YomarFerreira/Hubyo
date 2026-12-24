@@ -316,6 +316,57 @@ class Distributor(unittest.TestCase):
         out = "\n".join(map(json.dumps, lines)).encode()
         self.assertEqual(runner._extract_summary(out, b""), "Boa noite")
 
+    def test_codex_login_is_not_assumed(self):
+        from server.providers import codex_cli as c
+        chatgpt = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"access_token": "t"}}
+        cases = [   # auth.json, o que o Codex responde, chave no Hubyo -> login, teste ok, chave repassada
+            (None, None, "", None, False, None),
+            ({}, None, "", None, False, None),
+            ({"auth_mode": None, "OPENAI_API_KEY": None}, "chatgpt", "", None, False, None),
+            ({"auth_mode": "chatgpt", "tokens": {}}, "chatgpt", "", None, False, None),
+            (chatgpt, None, "", "chatgpt", True, None),
+            (chatgpt, None, "sk-hub", "chatgpt", True, None),   # a chave nao passa na frente da conta
+            (None, "chatgpt", "", "chatgpt", True, None),       # login no cofre do sistema
+            (None, "api_key", "", "api_key", True, None),       # idem, com chave que nao da para ler
+            ({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-codex"}, None, "", "api_key", True, None),
+            ({}, None, "sk-hub", None, True, "sk-hub"),
+        ]
+        for info, cli, key, login, ok, passed in cases:
+            with self.subTest(info=info, cli=cli, key=key), \
+                 mock.patch.multiple(c, _codex_auth_info=lambda: info, _login_from_cli=lambda path: cli,
+                                     _get_cli_version=lambda b: "1", _measure=lambda fn: (b"", 1),
+                                     _fetch_models_from_api=lambda k: []), \
+                 mock.patch.object(c.shutil, "which", lambda b: "codex"), \
+                 mock.patch.dict("os.environ", {"OPENAI_API_KEY": key}):
+                codex = c.CodexCliAdapter()
+                self.assertEqual(c.codex_login(), login)
+                self.assertEqual(codex.key_env(), None if login else "OPENAI_API_KEY")
+                self.assertEqual(codex.auth_status()["has_key"], ok)
+                self.assertEqual(codex.test_connection().ok, ok)
+                self.assertEqual((codex.build_transport("oi", None).env_extras or {}).get("CODEX_API_KEY"), passed)
+        with mock.patch.multiple(c, _codex_auth_info=lambda: chatgpt), mock.patch.object(c.shutil, "which", lambda b: None):
+            self.assertEqual(c.CodexCliAdapter().test_connection().error_code, "CLI_NOT_FOUND")
+
+    def test_codex_login_asks_the_configured_program(self):
+        from server.providers import codex_cli as c
+        asked = []
+
+        def run(cmd, **k):
+            asked.append(cmd[0])
+            ok = cmd[0] == "D:/meu/codex.cmd"
+            return mock.Mock(returncode=0 if ok else 1, stdout="", stderr="Logged in using an API key" if ok else "Not logged in")
+        with mock.patch.multiple(c, _codex_auth_info=lambda: None, _cli_login={}, _get_cli_version=lambda b: "1"), \
+             mock.patch.object(c.shutil, "which", lambda b: b), mock.patch.object(c.subprocess, "run", run), \
+             mock.patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            codex = c.CodexCliAdapter()
+            self.assertFalse(codex.auth_status()["has_key"])
+            for _ in range(2):
+                self.assertTrue(codex.auth_status("D:/meu/codex.cmd")["has_key"])
+            result = codex.test_connection("D:/meu/codex.cmd")
+            self.assertEqual((result.ok, result.auth_method), (True, "api_key"))
+            self.assertFalse(codex.test_connection().ok)
+        self.assertEqual(asked, ["codex", "D:/meu/codex.cmd"])   # a resposta vale por um tempo
+
     def test_codex_gets_chat_and_write_limits(self):
         import json, tempfile
         from server import project_scaffold as scaffold

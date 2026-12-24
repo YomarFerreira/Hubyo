@@ -1352,7 +1352,8 @@ async def _dispatch(
         # verificam se a chave está presente ANTES de disparar o CLI/REST para evitar que
         # uma chave ausente ou vazia sobrescreva credenciais válidas de outros providers.
         key_env_name = adapter.key_env()
-        if key_env_name and agent_provider != "anthropic" and not os.environ.get(key_env_name):
+        if (key_env_name and agent_provider != "anthropic" and not os.environ.get(key_env_name)
+                and not adapter.auth_status(agent_cli_path).get("has_key")):
             human = await repo.get_human_profile(pool)
             human_name = human.get("display_name", "") if human else ""
             await _post_funny_prebuilt(

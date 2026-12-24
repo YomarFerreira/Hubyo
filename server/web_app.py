@@ -38,7 +38,6 @@ from server.config import ENV_FILE, load_settings
 from server.db import Database, close_pool, get_pool
 from server.providers import CLIAdapter, ProviderRegistry
 from server.providers.base import default_model, default_model_env
-from server.providers.claude_cli import read_claude_oauth_token
 
 # Carrega o .env em os.environ antes de qualquer leitura das chaves dos providers.
 load_dotenv(ENV_FILE, override=True)
@@ -159,10 +158,8 @@ PROVIDER_DEFS: dict[str, dict] = {
         "help_update":    "npm update -g @openai/codex",
         "help_uninstall": "npm uninstall -g @openai/codex",
         "help_terminal": [
-            "Salve sua API Key acima clicando em <em>Salvar</em>.",
-            "No Windows: abra um terminal PowerShell <strong>como Administrador</strong> (clique direito no ícone → <em>Executar como administrador</em>).",
-            "No terminal, execute: <code>codex</code> — na primeira execução ele inicia o processo de autenticação.",
-            "Após concluir, feche o terminal de administrador e volte aqui.",
+            "Para usar sua conta ChatGPT, abra um terminal e execute: <code>codex login</code>.",
+            "Para usar uma API Key, salve-a acima clicando em <em>Salvar</em>; o login não é necessário.",
             "Clique em <em>Testar conexão</em> para confirmar que está tudo certo.",
         ],
     },
@@ -185,9 +182,6 @@ def _write_env_key(key: str, value: str) -> None:
         new_lines.append(f"{key}={value}")
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.environ[key] = value
-
-# Alias usado em api_list_providers (le ~/.claude/.credentials.json).
-_read_claude_oauth_token = read_claude_oauth_token
 
 
 async def _dispatch_clarify(
@@ -623,7 +617,7 @@ async def api_list_providers():
         db = db_rows.get(prov, {})
         try:
             adapter = ProviderRegistry.get(prov)
-            auth = adapter.auth_status()
+            auth = adapter.auth_status(db.get("cli_path"))
             has_key = auth.get("has_key")
             auth_method = auth.get("auth_method")
             cli_n = type(adapter).cli_name()
@@ -1049,14 +1043,14 @@ async def api_health():
     # Dispatcher / fila
     disp = autonomous_runner.get_dispatcher_status()
 
+    cli_paths = {r["provider"]: r["cli_path"] for r in await repo.list_provider_configs(pool)} if db_ok else {}
     # Providers — so verifica se estao configurados; teste completo e sob demanda
     providers_status = []
     for provider_code, pdef in PROVIDER_DEFS.items():
         key_env = pdef.get("key_env", "")
-        has_key = bool(os.environ.get(key_env, ""))
-        if provider_code == "anthropic" and not has_key:
-            token = _read_claude_oauth_token()
-            has_key = bool(token)
+        has_key = ProviderRegistry.get(provider_code).auth_status(cli_paths.get(provider_code)).get("has_key")
+        if has_key is None:
+            has_key = bool(os.environ.get(key_env, ""))
         providers_status.append({
             "provider": provider_code,
             "label": pdef["label"],

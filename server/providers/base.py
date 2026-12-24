@@ -177,7 +177,7 @@ class BaseAdapter(ABC):
             return chosen
         return next((m.id for m in self.list_models()), None)
 
-    def auth_status(self) -> dict[str, Any]:
+    def auth_status(self, cli_path: str | None = None) -> dict[str, Any]:
         return {}
 
 

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -24,9 +25,13 @@ from server.providers.base import (
 _PROVIDER  = "openai"
 _TRANSPORT = "cli"
 
+def _codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
 def _chatgpt_models() -> list[ModelInfo]:
     """Modelos que a conta ChatGPT aceita: o proprio Codex guarda esse catalogo e o atualiza."""
-    path = Path.home() / ".codex" / "models_cache.json"
+    path = _codex_home() / "models_cache.json"
     try:
         models = json.loads(path.read_text(encoding="utf-8"))["models"]
         return [ModelInfo(m["slug"], m.get("display_name") or m["slug"])
@@ -35,21 +40,56 @@ def _chatgpt_models() -> list[ModelInfo]:
         return []
 
 
-def _codex_auth_info() -> dict:
-    """Lê ~/.codex/auth.json e retorna o modo de autenticação e plano do Codex.
-    Retorna {} se o arquivo não existir ou não puder ser lido."""
-    path = Path.home() / ".codex" / "auth.json"
+def _codex_auth_info() -> dict | None:
+    """O login guardado pelo Codex em auth.json. None se o arquivo nao existir."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        info = json.loads((_codex_home() / "auth.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
     except Exception:
         return {}
+    return info if isinstance(info, dict) else {}
 
 
-def _codex_is_chatgpt_mode() -> bool:
-    """Retorna True se o Codex CLI está em modo ChatGPT OAuth (não API Key).
-    Nesse modo só valem os modelos do catálogo da conta (_chatgpt_models)."""
+# Resposta do proprio Codex, por executavel: (instante, login).
+_cli_login: dict[str, tuple[float, str | None]] = {}
+_CLI_LOGIN_TTL = 30
+
+
+def _login_from_cli(cli_path: str | None = None) -> str | None:
+    """Sem auth.json, o login pode estar no cofre de senhas do sistema: so o Codex sabe."""
+    bin_ = shutil.which(cli_path or "codex") or cli_path or "codex"
+    known = _cli_login.get(bin_)
+    if known and time.monotonic() - known[0] < _CLI_LOGIN_TTL:
+        return known[1]
+    login = None
+    try:
+        out = subprocess.run([bin_, "login", "status"],
+                             capture_output=True, text=True, timeout=6, stdin=subprocess.DEVNULL)
+        if out.returncode == 0:
+            login = "chatgpt" if "chatgpt" in (out.stdout + out.stderr).lower() else "api_key"
+    except Exception:
+        pass
+    _cli_login[bin_] = (time.monotonic(), login)
+    return login
+
+
+def codex_login(cli_path: str | None = None) -> str | None:
+    """Como o Codex esta logado: "chatgpt", "api_key" ou None. Exige a credencial de verdade:
+    com o arquivo vazio, ate o `codex login status` responde que ha login."""
     info = _codex_auth_info()
-    return info.get("auth_mode") == "chatgpt" or info.get("OPENAI_API_KEY") is None
+    if info is None:
+        return _login_from_cli(cli_path)
+    tokens = info.get("tokens") or {}
+    if info.get("auth_mode") != "apikey" and (tokens.get("access_token") or tokens.get("refresh_token")):
+        return "chatgpt"
+    return "api_key" if info.get("OPENAI_API_KEY") else None
+
+
+def _api_key() -> str:
+    """A chave que o Codex vai usar: a do login dele ou a salva no Hubyo."""
+    return (_codex_auth_info() or {}).get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+
 
 # Filtros para a lista dinâmica vinda de /v1/models:
 # só modelos de chat/completion, sem embeddings, TTS, Whisper, etc.
@@ -111,9 +151,13 @@ class CodexCliAdapter(CLIAdapter):
 
     @classmethod
     def key_env(cls) -> str | None:
-        # Em modo ChatGPT OAuth não é necessária API key; retorna None para
-        # que o pre-flight check do runner não bloqueie o dispatch.
-        return None if _codex_is_chatgpt_mode() else "OPENAI_API_KEY"
+        # Com o Codex logado a chave não é necessária; None evita que o pre-flight
+        # check do runner bloqueie o dispatch.
+        return None if codex_login() else "OPENAI_API_KEY"
+
+    def auth_status(self, cli_path: str | None = None) -> dict:
+        login = codex_login(cli_path) or ("api_key" if os.environ.get("OPENAI_API_KEY") else None)
+        return {"has_key": bool(login), "auth_method": "chatgpt_oauth" if login == "chatgpt" else login}
 
     @classmethod
     def cli_name(cls) -> str:
@@ -131,7 +175,10 @@ class CodexCliAdapter(CLIAdapter):
             f" --skip-git-repo-check"
             f" -c \"approval_policy='never'\" -c \"sandbox_mode='read-only'\""
         )
-        return CLITransport(command=cmd)
+        # Sem login, o Codex so aceita a chave por esta variavel; OPENAI_API_KEY ele ignora.
+        key = os.environ.get("OPENAI_API_KEY")
+        extras = {"CODEX_API_KEY": key} if key and not codex_login(cli_path) else None
+        return CLITransport(command=cmd, env_extras=extras)
 
     def workspace_flags(self, workspace: Path) -> str:
         """Chat (MCP) e escrita so no workspace e nas camadas de Escrita do agente."""
@@ -164,34 +211,34 @@ class CodexCliAdapter(CLIAdapter):
         return "".join(f' -c "{o}"' for o in options) + dirs
 
     def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
-        # Detecta modo de auth antes de qualquer outra coisa
-        auth_info = _codex_auth_info()
-        chatgpt_mode = _codex_is_chatgpt_mode()
-        api_key = os.environ.get("OPENAI_API_KEY", "")
+        login = codex_login(cli_path)
+        api_key = _api_key()
 
-        if not chatgpt_mode and not api_key:
+        if not login and not api_key:
             return DiagnosticResult(
                 ok=False, provider=_PROVIDER, transport=_TRANSPORT,
-                message="OPENAI_API_KEY não configurada e Codex não está em modo ChatGPT.",
+                message="O Codex não está logado e não há chave da OpenAI salva.",
                 error_code="API_KEY_MISSING",
-                suggestion="Crie sua chave em platform.openai.com/api-keys e salve acima, ou execute 'codex auth' para autenticar via ChatGPT.",
+                suggestion="No terminal, execute 'codex login' para entrar com a conta ChatGPT, ou crie uma chave "
+                           "em platform.openai.com/api-keys e salve acima.",
             )
 
-        bin_ = shutil.which(cli_path or "codex") or cli_path or "codex"
-        cli_installed = bool(shutil.which(bin_))
-        cli_version = _get_cli_version(bin_) if cli_installed else None
-        cli_note = (
-            "" if cli_installed
-            else " (⚠ CLI 'codex' não encontrado no PATH — instale com: npm install -g @openai/codex)"
-        )
-        plan = auth_info.get("tokens", {}).get("id_token", "")  # não expomos o token
+        bin_ = shutil.which(cli_path or "codex")
+        if not bin_:
+            return DiagnosticResult(
+                ok=False, provider=_PROVIDER, transport=_TRANSPORT,
+                message="CLI 'codex' não encontrado.",
+                error_code="CLI_NOT_FOUND",
+                suggestion="Instale com: npm install -g @openai/codex",
+            )
+        cli_version = _get_cli_version(bin_)
 
         # Modo ChatGPT OAuth: não precisamos de API key para confirmar que está funcional
-        if chatgpt_mode:
+        if login == "chatgpt":
             plan_type = ""
             try:
                 import base64
-                payload = auth_info.get("tokens", {}).get("id_token", "").split(".")[1]
+                payload = _codex_auth_info()["tokens"]["id_token"].split(".")[1]
                 pad = payload + "=" * (-len(payload) % 4)
                 claims = json.loads(base64.urlsafe_b64decode(pad))
                 plan_type = claims.get("https://api.openai.com/auth", {}).get("chatgpt_plan_type", "")
@@ -200,13 +247,25 @@ class CodexCliAdapter(CLIAdapter):
             plan_note = f" — plano: {plan_type}" if plan_type else ""
             return DiagnosticResult(
                 ok=True, provider=_PROVIDER, transport=_TRANSPORT,
-                message=f"Codex autenticado via ChatGPT OAuth ✓{plan_note}{cli_note}",
+                message=f"Codex autenticado via ChatGPT OAuth ✓{plan_note}",
                 error_code="OK",
                 auth_method="chatgpt_oauth",
                 cli_version=cli_version,
-                cli_path_used=bin_ if cli_installed else None,
+                cli_path_used=bin_,
                 model_used=default_model(_PROVIDER),
                 models_available=[m.id for m in _chatgpt_models()],
+            )
+
+        # Chave no cofre do sistema: o Codex a usa, mas nao da para le-la nem testa-la daqui.
+        if not api_key:
+            return DiagnosticResult(
+                ok=True, provider=_PROVIDER, transport=_TRANSPORT,
+                message="Codex logado com uma API Key guardada no sistema ✓",
+                error_code="OK",
+                auth_method="api_key",
+                cli_version=cli_version,
+                cli_path_used=bin_,
+                model_used=default_model(_PROVIDER),
             )
 
         def _fetch():
@@ -222,12 +281,12 @@ class CodexCliAdapter(CLIAdapter):
             discovered = _fetch_models_from_api(api_key)
             return DiagnosticResult(
                 ok=True, provider=_PROVIDER, transport=_TRANSPORT,
-                message=f"Conexão estabelecida ✓{cli_note}",
+                message=f"Conexão estabelecida ✓",
                 error_code="OK",
                 latency_ms=latency_ms,
                 auth_method="api_key",
                 cli_version=cli_version,
-                cli_path_used=bin_ if cli_installed else None,
+                cli_path_used=bin_,
                 api_version="v1",
                 model_used=discovered[0].id if discovered else None,
                 models_available=[m.id for m in discovered[:10]],
@@ -272,9 +331,9 @@ class CodexCliAdapter(CLIAdapter):
             )
 
     def list_models(self) -> list[ModelInfo]:
-        if _codex_is_chatgpt_mode():
+        if codex_login() == "chatgpt":
             return _chatgpt_models()
-        api_key = os.environ.get("OPENAI_API_KEY", "")
+        api_key = _api_key()
         if api_key:
             return _fetch_models_from_api(api_key)
         return []
