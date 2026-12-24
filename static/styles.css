@@ -12,7 +12,8 @@
   --warn: #f5c542;
   --curate: #f0b429;
   --mention: #f5d90a;
-  --on-accent: #0b0d12;     /* texto sobre --accent */
+  --accent-fill: #6c8bff;   /* botoes e linhas; --accent e para texto, e escurece no tema claro */
+  --on-accent: #0b0d12;     /* texto sobre --accent-fill */
   --on-danger: #1a0d0d;
   --selected: #1f2740;
   --code-bg: #0b0d16;
@@ -39,7 +40,6 @@
   --warn: #855600;
   --curate: #8f5c00;
   --mention: #855600;
-  --on-accent: #ffffff;
   --on-danger: #ffffff;
   --selected: #d2dcfb;
   --code-bg: #f3f5fa;
@@ -78,7 +78,7 @@
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--accent);
+  background: var(--accent-fill);
 }
 
 body {
@@ -155,7 +155,7 @@ body {
 #btn-theme:focus-visible { outline-offset: -3px; }   /* por dentro, para nao crescer */
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--on-accent);
   border: none;
   border-radius: 8px;
@@ -192,7 +192,7 @@ body {
 }
 
 .resizer { flex: 0 0 auto; background: var(--border); }
-.resizer:hover, .resizer.dragging { background: var(--accent); }
+.resizer:hover, .resizer.dragging { background: var(--accent-fill); }
 .resizer-vertical { width: 4px; cursor: col-resize; }
 .resizer-horizontal { height: 4px; cursor: row-resize; }
 body.resizing { user-select: none; }
@@ -442,7 +442,7 @@ body.resizing { user-select: none; }
 }
 .curate-inline-actions { display: flex; gap: 8px; }
 .btn-curate-save {
-  background: var(--accent);
+  background: var(--accent-fill);
   border: none;
   border-radius: 6px;
   padding: 3px 12px;
@@ -1270,8 +1270,8 @@ select.m-ok option:not([class*="m-"]) { color: var(--text); }
 }
 .at-slider input::-moz-range-track { height: 20px; background: transparent; }
 .at-slider input::-moz-range-thumb { width: 4px; height: 16px; border: 0; border-radius: 2px; background: var(--text); }
-.at-slider input:hover::-webkit-slider-thumb { background: var(--accent); }
-.at-slider input:hover::-moz-range-thumb { background: var(--accent); }
+.at-slider input:hover::-webkit-slider-thumb { background: var(--accent-fill); }
+.at-slider input:hover::-moz-range-thumb { background: var(--accent-fill); }
 .at-slider input:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .at-slider output { min-width: 44px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
 .at-actions { margin: 4px 0; padding: 6px 0; position: sticky; bottom: -20px; z-index: 2; background: var(--panel); }   /* a vista mesmo com lista longa */
