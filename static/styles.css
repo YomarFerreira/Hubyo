@@ -116,15 +116,15 @@ body {
 .status {
   display: inline-flex;
   align-items: center;
-  height: 22px;
+  height: 26px;   /* como o botao de tema: cor cheia parece maior que os vizinhos com borda */
   font-size: 12px;
   line-height: 1;
   padding: 0 10px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 15%, transparent);   /* o tom do texto */
 }
-.status.online { color: var(--online); border-color: color-mix(in srgb, var(--online) 33%, transparent); }
-.status.offline { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 33%, transparent); }
+.status.online { color: var(--online); }
+.status.offline { color: var(--danger); }
 
 .btn-icon {
   background: var(--panel-2);
@@ -137,10 +137,22 @@ body {
 }
 .btn-icon:hover { border-color: var(--accent); }
 .btn-icon.hidden { display: none; }
-#btn-theme { display: flex; align-items: center; justify-content: center; width: 30px; padding: 0; }
-#btn-theme svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-:root:not([data-theme="light"]) #btn-theme .moon,
-:root[data-theme="light"] #btn-theme .sun { display: none; }
+/* Mostra o tema para o qual muda: as cores sao as do tema atual, invertidas. */
+#btn-theme {
+  position: relative; padding: 0; width: 26px; height: 26px; border: none; border-radius: 7px;
+  background: var(--text); color: var(--panel);
+  --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-7.5 -7.5 39 39' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='4.8'/%3E%3Cpath d='M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.7 1.7M17.7 17.7l1.7 1.7M19.4 4.6l-1.7 1.7M6.3 17.7l-1.7 1.7'/%3E%3C/svg%3E");
+}
+:root[data-theme="light"] #btn-theme {
+  --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-7.5 -7.5 39 39' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z'/%3E%3C/svg%3E");
+}
+/* Mascara do tamanho do botao: icone e fundo caem nos mesmos pixels em qualquer zoom. */
+#btn-theme::before {
+  content: ""; position: absolute; inset: 0; background: currentColor;
+  -webkit-mask: var(--icon) center / 100% 100% no-repeat; mask: var(--icon) center / 100% 100% no-repeat;
+}
+#btn-theme:hover { opacity: .85; }
+#btn-theme:focus-visible { outline-offset: -3px; }   /* por dentro, para nao crescer */
 
 .btn-primary {
   background: var(--accent);
