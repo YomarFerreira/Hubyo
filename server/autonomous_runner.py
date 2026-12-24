@@ -4,6 +4,7 @@ Ativo apenas com AUTONOMOUS_MODE=true. Cada execucao roda headless
 (`claude -p ... --permission-mode dontAsk`) e responde na thread via post_message.
 """
 import asyncio
+import contextlib
 import contextvars
 import json
 import os
@@ -421,6 +422,8 @@ def _run_quick(command: str, env_extras: dict[str, str] | None, timeout: float) 
         return proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_proc_tree(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=5)   # fecha os canais
         raise
 
 
@@ -1653,15 +1656,22 @@ def _run_streaming(
     session_key = f"{agent_code}:{thread_id}"
     _running_procs[session_key] = proc
 
+    # Cada leitor fecha o seu canal quando o programa termina, inclusive se for interrompido.
+    # Fechar daqui, com a leitura em andamento, poderia travar no Windows.
     def _read() -> None:
-        for raw in iter(proc.stdout.readline, b""):
-            handler.feed(raw)
+        with proc.stdout:
+            for raw in iter(proc.stdout.readline, b""):
+                handler.feed(raw)
+
+    def _read_errors() -> None:
+        with proc.stderr:
+            stderr_parts.extend(proc.stderr)
 
     # As duas saidas sao lidas ao mesmo tempo: o Codex escreve o prompt inteiro no stderr e, com
     # o canal cheio, ficava parado antes de comecar.
     stderr_parts: list[bytes] = []
     reader = threading.Thread(target=_read, daemon=True)
-    err_reader = threading.Thread(target=lambda: stderr_parts.extend(proc.stderr), daemon=True)
+    err_reader = threading.Thread(target=_read_errors, daemon=True)
     reader.start()
     err_reader.start()
     try:

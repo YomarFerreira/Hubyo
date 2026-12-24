@@ -116,5 +116,42 @@ class Live(unittest.TestCase):
         self.assertEqual(live_agents.count(), 0)
 
 
+class PipesTest(unittest.TestCase):
+    """Os canais do programa sao fechados quando ele termina e quando estoura o tempo."""
+
+    def check(self, run, code, timeout, expired):
+        procs, popen = [], subprocess.Popen
+
+        def spy(*a, **k):
+            proc = popen(*a, **k)
+            if k.get("shell"):
+                procs.append(proc)
+            return proc
+        with mock.patch.object(subprocess, "Popen", spy):
+            try:
+                run(f'"{sys.executable}" -c "{code}"', timeout)
+                self.assertFalse(expired)
+            except subprocess.TimeoutExpired:
+                self.assertTrue(expired)
+        deadline = time.monotonic() + 5
+        pipes = [procs[0].stdout, procs[0].stderr]
+        while not all(p.closed for p in pipes) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(all(p.closed for p in pipes))
+
+    def test_pipes_are_closed(self):
+        async def broadcast(event): pass
+        loop = asyncio.new_event_loop()
+        runs = {
+            "quick": lambda cmd, t: runner._run_quick(cmd, None, t),
+            "streaming": lambda cmd, t: runner._run_streaming(cmd, ".", "APP", 1, broadcast, loop, t, stream_json=False),
+        }
+        for name, run in runs.items():
+            for code, timeout, expired in (("print(1)", 20, False), ("import time; time.sleep(30)", 1, True)):
+                with self.subTest(run=name, expired=expired):
+                    self.check(run, code, timeout, expired)
+        loop.close()
+
+
 if __name__ == "__main__":
     unittest.main()

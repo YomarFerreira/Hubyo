@@ -72,12 +72,18 @@ class LiveAgent:
                  "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"},
         )
         threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=lambda: self.stderr.extend(self.proc.stderr), daemon=True).start()
+        threading.Thread(target=self._read_errors, daemon=True).start()
 
+    # Cada leitor fecha o seu canal quando o programa termina.
     def _read(self) -> None:
-        for raw in iter(self.proc.stdout.readline, b""):
-            self._lines.put(raw)
+        with self.proc.stdout:
+            for raw in iter(self.proc.stdout.readline, b""):
+                self._lines.put(raw)
         self._lines.put(None)
+
+    def _read_errors(self) -> None:
+        with self.proc.stderr:
+            self.stderr.extend(self.proc.stderr)
 
     def alive(self) -> bool:
         return self.proc.poll() is None
