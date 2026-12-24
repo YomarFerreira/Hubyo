@@ -1134,6 +1134,10 @@ select.m-ok option:not([class*="m-"]) { color: var(--text); }
 }
 .graph-header h2 {
   margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.08em;

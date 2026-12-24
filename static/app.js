@@ -20,6 +20,7 @@ const state = {
   replyTo: null,            // mensagem sendo respondida: {id, author, color, text}
   hubProjects: [],          // projetos do hub
   projectId: null,          // projeto escolhido no topo
+  configLoaded: false,      // projetos e agentes ja chegaram do servidor
   access: [],               // vinculos agente x camada
 };
 
@@ -63,6 +64,9 @@ async function loadHubProjects() {
 }
 
 function syncProjectSelects() {
+  const project = state.hubProjects.find((p) => p.id === state.projectId);
+  el("graph-title").textContent = "Teia de conversas" + (project ? ` · ${project.name}` : "");
+  el("graph-title").title = project ? project.name : "";
   if (state.projectId == null) return;
   el("project-select").value = String(state.projectId);
   el("config-project-select").value = String(state.projectId);
@@ -2293,6 +2297,7 @@ async function loadConfig() {
   state.projects = projects;
   state.access = access;
   await loadHubProjects();
+  state.configLoaded = true;
 
   renderConfigTables();
   refreshAgentSelects();

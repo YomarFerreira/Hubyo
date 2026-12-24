@@ -26,6 +26,8 @@
   let byId = new Map();
   let neighbors = new Map();     // id -> Set(id)
   let alpha = 0;
+  let shake = 0;                 // chacoalhada ao abrir ou trocar de projeto; perde forca sozinha
+  const calm = matchMedia("(prefers-reduced-motion: reduce)");
   let raf = 0;
   let W = 0, H = 0, dpr = 1;
   const view = { x: 0, y: 0, k: 1 };   // pan/zoom: tela = mundo * k + (x, y)
@@ -36,19 +38,27 @@
 
   async function refresh() {
     if (panel.classList.contains("collapsed")) { refresh.pending = true; return; }
+    if (!state.configLoaded) return;   // sem o projeto viriam as conversas de todos; loadThreads chama de novo
+    const project = state.projectId;
     let data;
     try {
       const res = await fetch("/api/graph" + (typeof projectQS === "function" ? projectQS() : ""));
       if (!res.ok) return;
       data = await res.json();
     } catch { return; }
+    if (project !== state.projectId) return;   // trocou de projeto enquanto a resposta vinha
+    const arrived = shown !== project;
+    shown = project;
     build(data);
+    if (arrived && !calm.matches) shake = 5;
   }
 
+  let shown;                     // projeto desenhado agora
   let _timer = 0;
   function refreshSoon() {
     clearTimeout(_timer);
-    _timer = setTimeout(refresh, 800);
+    // Projeto novo aparece na hora; mensagens em sequencia esperam e viram um pedido so.
+    _timer = setTimeout(refresh, shown === state.projectId ? 800 : 0);
   }
 
   function build({ threads, links }) {
@@ -133,6 +143,15 @@
       a.vx += dx * f; a.vy += dy * f;
       b.vx -= dx * f; b.vy -= dy * f;
     });
+    // chacoalhada: cada bolinha balanca no proprio ritmo
+    if (shake > 0.05) {
+      const now = performance.now() / 1000;
+      nodes.forEach((p, i) => {
+        p.vx += Math.sin(now * (7 + i % 3) + i * 2.4) * shake;
+        p.vy += Math.cos(now * (8 + i % 3) + i * 1.7) * shake;
+      });
+      shake *= 0.972;
+    }
     // gravidade fraca pro centro + amortecimento
     nodes.forEach((p) => {
       p.vx -= p.x * 0.012 * alpha;
