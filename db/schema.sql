@@ -168,3 +168,35 @@ ALTER TABLE agent_hub.threads ADD COLUMN IF NOT EXISTS hub_project_id INTEGER
     REFERENCES agent_hub.hub_projects(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_threads_hub_project ON agent_hub.threads (hub_project_id);
 ALTER TABLE agent_hub.hub_projects ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+
+-- Forca do pedido de parada (0 a 100): quanto maior, menos explicito precisa ser o pedido.
+ALTER TABLE agent_hub.agents ADD COLUMN IF NOT EXISTS stop_strength SMALLINT NOT NULL DEFAULT 50
+    CHECK (stop_strength BETWEEN 0 AND 100);
+
+-- Mensagens do teste "de quem e este assunto?", conferidas pelo humano, por projeto.
+CREATE TABLE IF NOT EXISTS agent_hub.area_test_cases (
+    id              SERIAL PRIMARY KEY,
+    hub_project_id  INTEGER NOT NULL REFERENCES agent_hub.hub_projects(id) ON DELETE CASCADE,
+    agent_id        INTEGER NOT NULL REFERENCES agent_hub.agents(id) ON DELETE CASCADE,
+    text            TEXT NOT NULL
+);
+
+-- Conectores da conta (bancos, e-mail...) alem do chat, e tempos de cada execucao.
+ALTER TABLE agent_hub.agents ADD COLUMN IF NOT EXISTS use_connectors BOOLEAN NOT NULL DEFAULT TRUE;
+
+CREATE TABLE IF NOT EXISTS agent_hub.run_metrics (
+    id          BIGSERIAL PRIMARY KEY,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    agent_id    INTEGER NOT NULL REFERENCES agent_hub.agents(id) ON DELETE CASCADE,
+    thread_id   INTEGER NOT NULL,
+    provider    TEXT NOT NULL,
+    model       TEXT,
+    warm        BOOLEAN NOT NULL,   -- o agente ja estava aberto
+    reply_s     REAL,               -- da mensagem ate a primeira resposta no chat
+    ready_s     REAL,               -- ate o programa estar pronto
+    post_s      REAL,               -- ate a resposta ficar escrita
+    tools_s     REAL NOT NULL,      -- tempo gasto em ferramentas
+    tool_calls  INTEGER NOT NULL,
+    total_s     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_metrics_created_idx ON agent_hub.run_metrics (created_at);

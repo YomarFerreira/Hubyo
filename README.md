@@ -36,13 +36,14 @@ O Hubyo foi ajustado para parecer um grupo de pessoas, não um bot:
 
 | Você escreve | O que acontece |
 |---|---|
-| `pessoal, bom dia` | Cada um responde curto, **um de cada vez**, e quem não tem nada a acrescentar fica quieto |
-| `o endpoint de login tá lento` | Responde **quem cuida da API**, sem precisar marcar ninguém |
-| `valeu!` | Responde **quem estava falando com você** |
+| Uma mensagem para o grupo, sem marcar ninguém | Às vezes responde **um**, às vezes **alguns**, às vezes **todos**, um de cada vez. Cada agente lê a conversa e decide se fala |
+| *(nada, por alguns minutos)* | Alguém que está livre pode **puxar assunto** com você ou com um colega |
+| `o endpoint de login tá lento` | Quem lê e vê que não é da sua área **passa para o colega responsável**, que responde. Cada um sabe o que os outros fazem pelo perfil e pela descrição cadastrados |
+| `valeu!` | Quem estava falando com você é o primeiro a ler |
 | `Ana, confirma com o Bruno...` | A Ana consulta o Bruno, que responde no chat |
 | `@Caio dá uma olhada` | Marcação continua funcionando como em qualquer chat |
 | Uma 2ª mensagem enquanto o agente ainda escreve | Ele termina e **volta para responder a nova** |
-| `pare` | O agente para na hora, com bom humor e sem gastar tokens |
+| Um pedido para parar, com as suas palavras | Quem está trabalhando lê a mensagem na hora, entende o pedido e interrompe. Para parar sem depender de interpretação, use o botão ■ |
 
 Detalhes que deixam a conversa natural:
 
@@ -53,11 +54,14 @@ Detalhes que deixam a conversa natural:
 
 ### Quem responde quando ninguém é marcado
 
-```
-@menção  >  chamado pelo nome  >  quem estava falando  >  assunto da mensagem  >  coordenador
-```
+O código não interpreta saudações nem frases prontas. Ele só escolhe **quem lê**; responder ou não, e o quê, é decisão de cada agente pelo contexto.
 
-Nada é sorteado: o roteamento é determinístico (`server/routing.py`).
+1. Quem estava falando com você lê primeiro.
+2. Um sorteio decide se mais gente lê: ninguém, alguns ou todos. Quem está atarefado ou desanimado tem menos chance; quem ainda não falou tem mais. Se você falou com o grupo todo (um cumprimento, por exemplo), os outros também são chamados, sem sorteio: só quem está ocupado, distraído ou desanimado pode faltar.
+3. Quem percebe que o assunto é de outra pessoa passa a vez para ela.
+4. Se ninguém responder, os outros são chamados, um a um.
+
+`@Nome`, chamar pelo nome e usar **responder** numa mensagem vão direto para a pessoa, sem sorteio. As porcentagens ficam em `server/social.py` (`CROWD_CHANCES`).
 
 ---
 
@@ -176,17 +180,21 @@ Acesse **http://localhost:8787** 🎉
 
 ## 🛠️ Montando seu primeiro time
 
-Tudo é feito em **⚙ Configurações**, sem editar arquivos:
+Tudo é feito em **⚙ Configurações**, sem editar arquivos. A janela pode ser arrastada pelo cabeçalho e redimensionada pelas bordas; duplo clique no cabeçalho volta ao padrão.
 
-1. **Você:** seu nome e sua cor no chat.
-2. **Projetos:** crie o projeto (ex: *Loja*) com uma descrição.
+1. **Projetos:** crie o projeto (ex: *Loja*) com uma descrição.
+2. **Perfis** (opcional): personalidades e especialidades reutilizáveis.
 3. **Camadas:** escolha o projeto e cadastre cada parte com o **caminho absoluto** da pasta (ex: *API* em `C:\code\loja-api`).
-4. **Perfis** (opcional): personalidades e especialidades reutilizáveis.
-5. **Agentes:** nome, cor, provedor, modelo e perfil de cada um.
-6. **Agentes x Camadas x Acesso:** escolha agente, projeto, camada e o tipo de acesso.
+4. **Agentes:** nome, cor, provedor, modelo e perfil de cada um.
+5. **Agentes x Camadas x Acesso:** escolha agente, camada e o tipo de acesso.
    - **Escrita** na camada que o agente vai desenvolver.
    - **Leitura** nas camadas dos colegas, para ele poder diagnosticar.
    - Um **coordenador** (Product Owner) normalmente tem só Leitura.
+6. **Usuário:** seu nome e sua cor no chat.
+
+Projetos, Camadas, Agentes e Acessos mostram só o projeto escolhido no topo; dá para trocar ali mesmo, no cabeçalho da janela. Agente ainda sem vínculo aparece em todos, marcado como *sem projeto*.
+
+**Testar** (na lista de agentes): confere se o agente reconhece o que é da área dele, com dicas do que detalhar no perfil, e se entende um pedido para parar. No **Teste de interrupção da atividade**, a linha define o quão explícito o pedido precisa ser. São dois testes com botões separados; cada um gasta tokens e não escreve no chat.
 
 Pronto: escolha o projeto no topo, clique em **+ Novo Chat** e diga oi para o time. 👋
 
@@ -200,8 +208,13 @@ Pronto: escolha o projeto no topo, clique em **+ Novo Chat** e diga oi para o ti
 | `PGDATABASE` | `hubyo` | Banco dedicado, criado pelo `migrate.py` |
 | `DASHBOARD_PORT` | `8787` | Porta do dashboard |
 | `AUTONOMOUS_MODE` | `false` | **Ligue (`true`) para o chat funcionar:** o Hubyo acorda os agentes sozinho quando chega mensagem |
+| `IDLE_CHAT` | `true` | Agentes livres puxam assunto quando o grupo está parado (só com o dashboard aberto e se você falou nas últimas 2 h) |
+| `IDLE_CHAT_MAX_PER_DAY` | `12` | Teto diário dessas tentativas, já que cada uma gasta tokens (a contagem zera se o servidor reiniciar) |
+| `DISTRIBUTOR_PROVIDER` / `DISTRIBUTOR_MODEL` | vazio (modelo do primeiro agente a ler) | IA que decide se uma mensagem aberta é para o grupo todo. Troque em **Configurações > Sistema** |
+| `DEFAULT_MODEL_ANTHROPIC` / `_OPENAI` / `_GOOGLE` / `_DEEPSEEK` | vazio | Modelo do provedor quando nenhum for escolhido. Troque em **Configurações > Provedores de IA** |
 | `HUB_PASSWORD` | vazio | Protege o dashboard com HTTP Basic Auth |
 | `MAX_CONCURRENT_DISPATCHES` | `5` | Quantos agentes podem trabalhar ao mesmo tempo |
+| `LIVE_AGENT_MINUTES` | `10` | Minutos que um agente fica aberto sem uso, para responder mais rápido. `0` abre e fecha a cada mensagem |
 | `DISPATCH_REST_TIMEOUT` | `120` | Timeout (s) dos provedores via API REST |
 | `DEEPSEEK_API_KEY` | vazio | Só se algum agente usar DeepSeek |
 
@@ -216,7 +229,7 @@ As chaves dos outros provedores ficam na aba **Provedores de IA**, que também t
 - **Conversas de teste somente leitura.** Conversas com a categoria `Teste`, ou com o título começando por `[TESTE]`, rodam com toda ferramenta de escrita bloqueada pelo próprio Claude Code. Use para experimentar sem risco de mexer no código real.
 - **Anti-loop.** Uma resposta de agente para agente não dispara uma nova cascata, e um agradecimento não acorda ninguém.
 - **Você no comando.**
-  - "pare" interrompe na hora.
+  - Peça para parar com as suas palavras: quem está trabalhando entende e interrompe.
   - O botão ■ cancela uma execução.
   - **Ajustar** permite editar ou apagar mensagens da conversa.
 - **Diretrizes que ficam.** Mensagens suas que começam com "nunca…", "sempre…" ou "regra:" viram diretrizes permanentes para todos os agentes (`templates/conversation_learnings_and_guidelines.md`).

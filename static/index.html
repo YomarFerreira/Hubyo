@@ -8,6 +8,10 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <div id="update-banner" class="hidden" role="status">
+    <span>Há uma versão nova, atualize a página</span>
+    <button type="button" id="btn-update-page" class="btn-primary btn-small">Atualizar</button>
+  </div>
   <header class="topbar">
     <div class="brand">
       <svg class="brand-dot" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28">
@@ -47,7 +51,7 @@
       </div>
 
       <div class="sidebar-section" id="active-agents-section" style="display:none">
-        <h2>Em Atividade</h2>
+        <h2>Em outras conversas</h2>
         <div id="active-agents-list"></div>
       </div>
     </aside>
@@ -124,20 +128,24 @@
     <div class="modal-content">
       <div class="modal-header">
         <h2>Configurações</h2>
+        <label class="project-picker" title="Mesmo filtro da página principal: Projetos, Camadas, Agentes e Acessos mostram só este projeto">
+          <span>Projeto</span>
+          <select id="config-project-select"></select>
+        </label>
         <button id="btn-close-config" class="btn-icon">✕</button>
       </div>
       <div class="tabs">
-        <button class="tab-btn active" data-tab="tab-human">Você</button>
-        <button class="tab-btn" data-tab="tab-agents">Agentes</button>
+        <button class="tab-btn active" data-tab="tab-projects">Projetos</button>
         <button class="tab-btn" data-tab="tab-profiles">Perfis</button>
-        <button class="tab-btn" data-tab="tab-projects">Projetos</button>
         <button class="tab-btn" data-tab="tab-layers">Camadas</button>
+        <button class="tab-btn" data-tab="tab-agents">Agentes</button>
         <button class="tab-btn" data-tab="tab-access">Agentes x Camadas x Acesso</button>
+        <button class="tab-btn" data-tab="tab-human">Usuário</button>
         <button class="tab-btn" data-tab="tab-providers">Provedores de IA</button>
         <button class="tab-btn" data-tab="tab-sistema">Sistema</button>
       </div>
 
-      <div id="tab-human" class="tab-panel active">
+      <div id="tab-human" class="tab-panel">
         <!-- Quando perfil ja existe: exibe a linha com botao Editar -->
         <table id="human-profile-table" class="cfg-table hidden" style="display:none">
           <thead><tr><th>Cor</th><th>Nome</th><th>Ações</th></tr></thead>
@@ -172,17 +180,56 @@
           <!-- Linha 2: modelo (select ou manual) + descrição -->
           <div class="cfg-form" style="flex-wrap:nowrap">
             <select id="a-model" title="Modelo" style="flex:0 0 240px">
-              <option value="">Padrão</option>
+              <option value="">Padrão do provedor</option>
             </select>
-            <input id="a-model-manual" type="text" placeholder="modelo (ex: gpt-4o)" title="Modelo (digitação manual)" style="flex:0 0 240px;display:none" />
+            <input id="a-model-manual" type="text" placeholder="nome do modelo" title="Modelo (digitação manual)" style="flex:0 0 240px;display:none" />
             <input id="a-desc" placeholder="descrição (opcional)" style="flex:1" />
           </div>
           <!-- Linha 3: ações -->
-          <div class="cfg-form">
+          <div class="cfg-form" style="justify-content:flex-end">
+            <label id="a-connectors-row" title="Bancos de dados, e-mail e outros conectores configurados no Claude Code. Sem eles, o agente abre mais rápido."><input id="a-connectors" type="checkbox" checked /> Usar os conectores da minha conta</label>
             <button type="submit" class="btn-primary" style="flex:0 0 auto">Salvar agente</button>
             <button type="button" id="a-cancel" class="btn-icon" style="flex:0 0 auto">Cancelar</button>
           </div>
         </form>
+        <section id="agent-test" class="hidden" aria-labelledby="at-title">
+          <div class="at-head">
+            <h3 id="at-title">Testar agente</h3>
+            <span id="at-status" class="at-muted" role="status"></span>
+            <button type="button" id="at-close" class="btn-icon" title="Fechar">✕</button>
+          </div>
+          <div class="at-cols">
+            <div class="at-col">
+              <h4>Teste de compreensão de contexto</h4>
+              <p class="at-muted">Avalia se o agente reconhece de quem é a responsabilidade por cada assunto.</p>
+              <button type="button" id="at-suggest" class="btn-small">Sugerir mensagens de contexto</button>
+              <div id="at-step-test" class="hidden">
+                <p class="at-case-head at-muted"><span>Mensagem</span><span>Quem deveria assumir</span></p>
+                <div id="at-cases"></div>
+                <div class="at-actions">
+                  <button type="button" id="at-run-context" class="btn-primary at-run">Testar compreensão</button>
+                </div>
+              </div>
+              <p id="at-context-status" class="at-muted" role="status"></p>
+              <div id="at-area-result"></div>
+            </div>
+            <div class="at-col">
+              <h4>Teste de interrupção da atividade</h4>
+              <p id="at-strength-help" class="at-muted"></p>
+              <div class="at-slider">
+                <span class="at-muted">Só se for claro</span>
+                <input id="at-strength" type="range" min="0" max="100" step="1" value="50" aria-label="Força do pedido de interrupção" />
+                <span class="at-muted">Até indireta</span>
+                <output id="at-strength-value" for="at-strength">50%</output>
+              </div>
+              <div class="at-actions">
+                <button type="button" id="at-run-stop" class="btn-primary at-run">Testar interrupção</button>
+              </div>
+              <p id="at-stop-status" class="at-muted" role="status"></p>
+              <div id="at-stop-result"></div>
+            </div>
+          </div>
+        </section>
       </div>
 
       <div id="tab-profiles" class="tab-panel">
@@ -207,7 +254,7 @@
         </form>
       </div>
 
-      <div id="tab-projects" class="tab-panel">
+      <div id="tab-projects" class="tab-panel active">
         <div class="tab-toolbar">
           <button type="button" id="btn-new-hub-project" class="btn-primary btn-small">+ Novo projeto</button>
         </div>
@@ -271,26 +318,45 @@
       </div>
 
       <div id="tab-sistema" class="tab-panel">
-        <div class="sh-toolbar">
-          <button type="button" id="btn-refresh-health" class="btn-primary btn-small">Atualizar</button>
-          <button type="button" id="btn-test-all-providers" class="btn-small">Testar todos os providers</button>
-          <span id="sh-timestamp" class="sh-timestamp"></span>
-        </div>
+        <form id="distributor-form" class="sh-section sh-distributor">
+          <h3 class="sh-section-title">Distribuidor de mensagens</h3>
+          <p class="at-muted">IA que lê as mensagens sem destinatário e decide se todos devem responder ou se basta uma pessoa. Se ela falhar, o Hubyo usa o modelo do primeiro agente a ler.</p>
+          <div class="cfg-form">
+            <label>Provedor <select id="ds-provider"></select></label>
+            <label>Modelo <select id="ds-model"></select></label>
+            <button type="submit" id="ds-save" class="btn-primary">Salvar e testar</button>
+          </div>
+          <p id="ds-status" class="at-muted" role="status"></p>
+        </form>
         <div class="sh-grid">
           <div class="sh-section">
-            <h3 class="sh-section-title">Infraestrutura</h3>
+            <div class="sh-toolbar">
+              <h3 class="sh-section-title">Infraestrutura</h3>
+              <span id="sh-timestamp" class="sh-timestamp"></span>
+              <button type="button" id="btn-refresh-health" class="btn-small">Atualizar</button>
+            </div>
             <div id="sh-infra"><span style="color:var(--muted);font-size:12px">carregando...</span></div>
           </div>
           <div class="sh-section">
-            <h3 class="sh-section-title">Providers</h3>
+            <div class="sh-toolbar">
+              <h3 class="sh-section-title">Providers</h3>
+              <button type="button" id="btn-test-all-providers" class="btn-small">Testar todos</button>
+            </div>
             <div id="sh-providers"><span style="color:var(--muted);font-size:12px">carregando...</span></div>
           </div>
+        </div>
+        <div class="sh-section sh-performance">
+          <h3 class="sh-section-title">Desempenho dos agentes nos últimos 7 dias</h3>
+          <p class="at-muted">Tempo da sua mensagem até a primeira resposta (valor do meio). <span id="sh-open-now"></span></p>
+          <div id="sh-performance"></div>
         </div>
       </div>
     </div>
   </div>
 
   <script src="/static/app.js"></script>
+  <script src="/static/modal-window.js"></script>
+  <script src="/static/agent-test.js"></script>
   <script src="/static/graph.js"></script>
 </body>
 </html>

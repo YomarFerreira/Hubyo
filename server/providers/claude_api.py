@@ -7,10 +7,10 @@ from server.providers.base import DiagnosticResult, ModelInfo, RESTAdapter
 class ClaudeApiAdapter(RESTAdapter):
     provider = "anthropic"
 
-    def execute(self, prompt: str, model: str | None) -> str:
+    def execute(self, prompt: str, model: str | None, timeout: int = 120, max_tokens: int = 8192) -> str:
         raise NotImplementedError("ClaudeApiAdapter não implementado — use ClaudeCliAdapter")
 
-    def test_connection(self) -> DiagnosticResult:
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         return DiagnosticResult(
             ok=False, provider="anthropic", transport="api",
             message="ClaudeApiAdapter não suportado — use o Claude Code CLI (Transport=CLI).",

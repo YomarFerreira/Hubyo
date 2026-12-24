@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp.server.fastmcp import FastMCP
 
+from server import conversation
 from server import repository as repo
 from server.db import get_pool
 
@@ -53,6 +54,15 @@ def _load_agent_code() -> str:
 
 
 AGENT_CODE = _load_agent_code()
+
+
+def _turn(name: str) -> str | None:
+    """Dado da mensagem em andamento. Num agente que fica aberto, o ambiente e o da primeira
+    mensagem; o hub informa o de cada uma no arquivo AGENT_HUB_TURN_FILE."""
+    turn_file = os.environ.get("AGENT_HUB_TURN_FILE")
+    if not turn_file:
+        return os.environ.get(name)
+    return json.loads(Path(turn_file).read_text(encoding="utf-8")).get(name)
 
 
 def _current_thread_id() -> int | None:
@@ -207,8 +217,8 @@ async def post_message(
     "cross_repo_finding" com evidencia de arquivo). Fica escondido por padrao no
     dashboard e aparece ao clicar na mensagem."""
     # O marcador [PASSO] nunca aparece no chat; se so havia ele, nada e publicado.
-    had_pass = bool(re.search(r"\[\s*passo\s*\]", content, flags=re.IGNORECASE))
-    content = re.sub(r"\[\s*passo\s*\]", "", content, flags=re.IGNORECASE).strip()
+    had_pass = bool(re.search(r"\[\s*passo\s*(?::[^\]]*)?\]", content, flags=re.IGNORECASE))
+    content = re.sub(r"\[\s*passo\s*(?::[^\]]*)?\]", "", content, flags=re.IGNORECASE).strip()
     if not content or content.upper() == "PASSO" or (had_pass and len(content) <= 80):
         return {"ok": True, "skipped": "passou a vez - nada publicado"}
     pool = await get_pool()
@@ -239,8 +249,11 @@ async def post_message(
                 "Fale so com os colegas deste projeto (veja whoami)."
             )
     meta: dict = {}
-    if os.environ.get("AGENT_HUB_IS_AGENT_REPLY") == "1":
+    if _turn("AGENT_HUB_IS_AGENT_REPLY") == "1":
         meta["agent_hop"] = 1
+    # Papo espontaneo (server/idle_chat.py): marca a mensagem para o hub limitar a frequencia.
+    if _turn("AGENT_HUB_SOCIAL"):
+        meta["social"] = _turn("AGENT_HUB_SOCIAL")
     message = await repo.post_message(
         pool,
         thread_id=thread_id,
@@ -298,68 +311,7 @@ async def get_thread(thread_id: int, limit: int = 25) -> dict[str, Any]:
     limit = max(1, int(limit or 25))
     pool = await get_pool()
     await _check_same_project(pool, thread_id)
-    thread = await repo.get_thread(pool, thread_id)
-    human = await repo.get_human_profile(pool)
-    human_name = (human or {}).get("display_name") or "Humano"
-    agents = {a["code"]: a["display_name"] for a in await repo.list_agents(pool)}
-
-    # Busca folgada: duplicatas ocultas e notas internas sao descartadas abaixo.
-    paged = await repo.get_thread_messages(pool, thread_id, limit=max(limit, 1) * 4)
-    raw = paged["messages"]
-    _SYSTEM = ("[execucao automatica]", "[hub]")
-
-    def _meta(m: dict) -> dict:
-        meta = m.get("metadata")
-        if isinstance(meta, str):
-            try:
-                meta = json.loads(meta)
-            except Exception:
-                return {}
-        return meta if isinstance(meta, dict) else {}
-
-    visible = [
-        m for m in raw
-        if not (isinstance(m.get("content"), str) and m["content"].startswith(_SYSTEM))
-        and not _meta(m).get("hidden_duplicate")
-    ]
-    omitted = max(0, len(visible) - limit)
-    visible = visible[-limit:]
-
-    out = []
-    for i, m in enumerate(visible):
-        recent = i >= len(visible) - 6  # as ultimas 6 vem inteiras
-        text = m.get("content") or ""
-        cap = 6000 if recent else 500
-        if len(text) > cap:
-            text = text[:cap] + " [...]"
-        if m.get("sender_type") == "human":
-            sender = f"{human_name} (humano)"
-            targets = _meta(m).get("all_targets") or []
-            to = [agents.get(c, c) for c in targets]
-        else:
-            sender = m.get("sender_agent_name") or m.get("sender_agent_code") or "?"
-            to = [m["target_agent_name"]] if m.get("target_agent_name") else []
-        created = m.get("created_at")
-        item = {
-            "id": m.get("id"),
-            "de": sender,
-            "quando": created.astimezone().strftime("%d/%m %H:%M") if hasattr(created, "astimezone") else str(created),
-            "texto": text,
-        }
-        if to:
-            item["para"] = to
-        if m.get("msg_type") and m["msg_type"] != "note":
-            item["tipo"] = m["msg_type"]
-        reply = _meta(m).get("reply_to")
-        if isinstance(reply, dict):
-            item["respondendo_a"] = {"id": reply.get("id"), "de": reply.get("de"), "trecho": reply.get("trecho")}
-        out.append(item)
-
-    return {
-        "thread": {k: thread.get(k) for k in ("id", "title", "status", "category")},
-        "ha_mensagens_mais_antigas": bool(omitted or paged["has_more"]),
-        "mensagens": out,
-    }
+    return await conversation.read(pool, thread_id, limit)
 
 
 @mcp.tool()

@@ -23,11 +23,10 @@ from server.providers.openai_api import OpenAIApiAdapter
 
 ProviderRegistry.register(ClaudeCliAdapter, default=True)   # anthropic/CLI
 ProviderRegistry.register(ClaudeApiAdapter)                  # anthropic/API (stub)
-ProviderRegistry.register(DeepSeekTuiAdapter,  default=True) # deepseek/CLI via codewhale (default)
 ProviderRegistry.register(DeepSeekApiAdapter)                # deepseek/API (texto, sem ferramentas)
-ProviderRegistry.register(DeepSeekCliAdapter)                # deepseek/CLI legado (via claude redirect)
-ProviderRegistry.register(GeminiApiAdapter,  default=True)  # google/API
-ProviderRegistry.register(GeminiCliAdapter)                  # google/CLI (stub)
+ProviderRegistry.register(DeepSeekCliAdapter, default=True)  # deepseek/CLI pelo Claude Code
+ProviderRegistry.register(GeminiApiAdapter)                  # google/API (so texto, sem ferramentas)
+ProviderRegistry.register(GeminiCliAdapter,  default=True)   # google/CLI
 ProviderRegistry.register(CodexCliAdapter,   default=True)  # openai/CLI
 ProviderRegistry.register(OpenAIApiAdapter)                  # openai/API (stub)
 

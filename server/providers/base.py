@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import enum
+import os
 import subprocess
 import time
 import urllib.error
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -75,6 +77,17 @@ class TestResult:
 
 # -------------------------------------------------------------------- helpers
 
+def default_model_env(provider: str) -> str:
+    return f"DEFAULT_MODEL_{provider.upper()}"
+
+
+def default_model(provider: str) -> str | None:
+    """Modelo padrao escolhido em Configuracoes > Provedores de IA."""
+    return os.environ.get(default_model_env(provider), "").strip() or None
+
+
+NO_MODEL = "nenhum modelo disponível: não foi possível buscar a lista do provedor"
+
 def _read_http_error(exc: urllib.error.HTTPError) -> str:
     try:
         return exc.read().decode("utf-8", errors="replace")[:500]
@@ -126,6 +139,12 @@ class BaseAdapter(ABC):
     provider: str
     transport_type: TransportType
 
+    uses_claude_code: bool = False
+    """Roda pelo Claude Code: le o .mcp.json, respeita as permissoes e o modo somente leitura."""
+
+    unset_model_label: str = "Automático (primeiro da lista)"
+    """O que vale quando nenhum modelo foi escolhido, para mostrar na tela."""
+
     supports_model_discovery: bool = False
     """True if this adapter can return a useful list of available models.
     False for stubs or adapters with no known model catalog."""
@@ -141,13 +160,22 @@ class BaseAdapter(ABC):
         return None
 
     @abstractmethod
-    def test_connection(self) -> DiagnosticResult:
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         """Validates credentials and connectivity. Returns a complete diagnostic.
+        cli_path: executavel informado na tela; sem ele, o do PATH.
         Must never raise — all errors are captured in the returned DiagnosticResult."""
         ...
 
     def list_models(self) -> list[ModelInfo]:
+        """Modelos que o provedor informa agora; vazio se nao deu para consultar."""
         return []
+
+    def first_model(self, model: str | None) -> str | None:
+        """Modelo pedido, o padrao escolhido ou o primeiro que o provedor listar."""
+        chosen = model or default_model(self.provider)
+        if chosen:
+            return chosen
+        return next((m.id for m in self.list_models()), None)
 
     def auth_status(self) -> dict[str, Any]:
         return {}
@@ -156,6 +184,11 @@ class BaseAdapter(ABC):
 class CLIAdapter(BaseAdapter, ABC):
     """Adapter that drives a local CLI binary."""
     transport_type = TransportType.CLI
+
+    def workspace_flags(self, workspace: Path) -> str:
+        """Opcoes extras para trabalhar como agente no workspace (chat e pastas de escrita),
+        quando o CLI nao le isso de um arquivo de la."""
+        return ""
 
     @abstractmethod
     def build_transport(
@@ -168,7 +201,7 @@ class RESTAdapter(BaseAdapter, ABC):
     transport_type = TransportType.API
 
     @abstractmethod
-    def execute(self, prompt: str, model: str | None) -> str:
+    def execute(self, prompt: str, model: str | None, timeout: int = 120, max_tokens: int = 8192) -> str:
         """Synchronous HTTP call — run with asyncio.to_thread in async context.
         Returns the response text. Raises urllib.error.HTTPError on HTTP failures."""
         ...

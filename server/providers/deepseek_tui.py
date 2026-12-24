@@ -23,12 +23,6 @@ from server.providers.base import (
 _PROVIDER  = "deepseek"
 _TRANSPORT = "cli"
 
-_CODEWHALE_MODELS = [
-    ModelInfo("deepseek-v4-flash", "DeepSeek V4 Flash — rápido, equilibrado"),
-    ModelInfo("deepseek-v4-pro",   "DeepSeek V4 Pro — mais capaz"),
-]
-
-
 def _list_models_live(bin_: str) -> list[ModelInfo]:
     """Consulta `codewhale model list --provider deepseek` para lista atualizada."""
     try:
@@ -40,14 +34,10 @@ def _list_models_live(bin_: str) -> list[ModelInfo]:
         models = []
         for line in lines:
             mid = line.split()[0]
-            label = _CODEWHALE_MODELS_MAP.get(mid, mid)
-            models.append(ModelInfo(mid, label))
-        return models or _CODEWHALE_MODELS
+            models.append(ModelInfo(mid, mid))
+        return models
     except Exception:
-        return _CODEWHALE_MODELS
-
-
-_CODEWHALE_MODELS_MAP = {m.id: m.display_name for m in _CODEWHALE_MODELS}
+        return []
 
 
 class DeepSeekTuiAdapter(CLIAdapter):
@@ -68,17 +58,18 @@ class DeepSeekTuiAdapter(CLIAdapter):
         self, prompt: str, model: str | None, cli_path: str | None = None
     ) -> CLITransport:
         bin_ = cli_path or shutil.which("codewhale") or "codewhale"
-        model_id = model or "deepseek-v4-flash"
+        model = self.first_model(model)
+        model_flag = f" --model {model}" if model else ""
         prompt_esc = prompt.replace('"', '\\"').replace("\n", "\\n")
         cmd = (
-            f'"{bin_}" --provider deepseek --model {model_id} '
+            f'"{bin_}" --provider deepseek{model_flag} '
             f'exec --auto --output-format stream-json "{prompt_esc}"'
         )
         deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "")
         env_extras = {"DEEPSEEK_API_KEY": deepseek_key} if deepseek_key else {}
         return CLITransport(command=cmd, env_extras=env_extras, stream_json=True)
 
-    def test_connection(self) -> DiagnosticResult:
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         bin_ = shutil.which("codewhale")
         if not bin_:
             return DiagnosticResult(
@@ -109,7 +100,7 @@ class DeepSeekTuiAdapter(CLIAdapter):
             auth_method="api_key",
             cli_version=cli_version,
             cli_path_used=bin_,
-            model_used=discovered[0].id if discovered else "deepseek-v4-flash",
+            model_used=discovered[0].id if discovered else None,
             models_available=[m.id for m in discovered],
         )
 
@@ -117,4 +108,4 @@ class DeepSeekTuiAdapter(CLIAdapter):
         bin_ = shutil.which("codewhale")
         if bin_:
             return _list_models_live(bin_)
-        return _CODEWHALE_MODELS
+        return []

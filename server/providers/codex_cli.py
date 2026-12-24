@@ -18,17 +18,21 @@ from server.providers.base import (
     _get_cli_version,
     _measure,
     _read_http_error,
+    default_model,
 )
 
 _PROVIDER  = "openai"
 _TRANSPORT = "cli"
 
-# Modelos que o Codex aceita com autenticação ChatGPT (OAuth, sem API Key).
-# Usado como fallback quando não há OPENAI_API_KEY e/ou o Codex está em modo OAuth.
-_CHATGPT_OAUTH_MODELS = [
-    ModelInfo("o3",      "o3 — raciocínio avançado"),
-    ModelInfo("o4-mini", "o4-mini — raciocínio rápido"),
-]
+def _chatgpt_models() -> list[ModelInfo]:
+    """Modelos que a conta ChatGPT aceita: o proprio Codex guarda esse catalogo e o atualiza."""
+    path = Path.home() / ".codex" / "models_cache.json"
+    try:
+        models = json.loads(path.read_text(encoding="utf-8"))["models"]
+        return [ModelInfo(m["slug"], m.get("display_name") or m["slug"])
+                for m in models if m.get("visibility") == "list"]
+    except Exception:
+        return []
 
 
 def _codex_auth_info() -> dict:
@@ -43,14 +47,14 @@ def _codex_auth_info() -> dict:
 
 def _codex_is_chatgpt_mode() -> bool:
     """Retorna True se o Codex CLI está em modo ChatGPT OAuth (não API Key).
-    Nesse modo, o Codex não aceita a flag -m com modelos arbitrários."""
+    Nesse modo só valem os modelos do catálogo da conta (_chatgpt_models)."""
     info = _codex_auth_info()
     return info.get("auth_mode") == "chatgpt" or info.get("OPENAI_API_KEY") is None
 
 # Filtros para a lista dinâmica vinda de /v1/models:
 # só modelos de chat/completion, sem embeddings, TTS, Whisper, etc.
 _INCLUDE_RE = re.compile(
-    r"^(gpt-[34]|gpt-4\.|o[134]-|o3$|o4-|chatgpt-4)",
+    r"^(gpt-|chatgpt-|o\d)",
     re.IGNORECASE,
 )
 _EXCLUDE_RE = re.compile(
@@ -60,24 +64,6 @@ _EXCLUDE_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}|:)",  # aliases com data de versão
     re.IGNORECASE,
 )
-
-# Descrições amigáveis para modelos conhecidos
-_MODEL_LABELS: dict[str, str] = {
-    "o3":              "o3 — raciocínio avançado",
-    "o3-mini":         "o3-mini — raciocínio compacto",
-    "o4-mini":         "o4-mini — raciocínio rápido",
-    "o1":              "o1 — raciocínio preciso",
-    "o1-mini":         "o1-mini — raciocínio rápido",
-    "gpt-4.1":         "GPT-4.1 — última geração",
-    "gpt-4.1-mini":    "GPT-4.1 mini — equilibrado",
-    "gpt-4.1-nano":    "GPT-4.1 nano — ultrarrápido, econômico",
-    "gpt-4o":          "GPT-4o — multimodal",
-    "gpt-4o-mini":     "GPT-4o mini — rápido, econômico",
-    "gpt-4-turbo":     "GPT-4 Turbo",
-    "gpt-4":           "GPT-4",
-    "gpt-3.5-turbo":   "GPT-3.5 Turbo",
-    "gpt-3.5-turbo-16k":"GPT-3.5 Turbo 16k — contexto expandido",
-}
 
 # Cache em memória: (timestamp, lista) — evita uma chamada à API por abertura do dropdown
 _model_cache: tuple[float, list[ModelInfo]] | None = None
@@ -106,8 +92,7 @@ def _fetch_models_from_api(api_key: str) -> list[ModelInfo]:
                 continue
             if _EXCLUDE_RE.search(mid):
                 continue
-            label = next((v for k, v in _MODEL_LABELS.items() if mid == k), mid)
-            models.append(ModelInfo(mid, label))
+            models.append(ModelInfo(mid, mid))
 
         if models:
             _model_cache = (now, models)
@@ -116,12 +101,13 @@ def _fetch_models_from_api(api_key: str) -> list[ModelInfo]:
         pass
 
     # API inacessível — devolve o fallback sem atualizar o cache
-    return _CHATGPT_OAUTH_MODELS
+    return []
 
 
 class CodexCliAdapter(CLIAdapter):
     provider = "openai"
     supports_model_discovery = True
+    unset_model_label = "O que estiver configurado no Codex"
 
     @classmethod
     def key_env(cls) -> str | None:
@@ -137,20 +123,47 @@ class CodexCliAdapter(CLIAdapter):
         self, prompt: str, model: str | None, cli_path: str | None = None
     ) -> CLITransport:
         bin_ = cli_path or shutil.which("codex") or "codex"
-        # Em modo ChatGPT OAuth (auth_mode=chatgpt) o Codex ignora a flag -m
-        # com modelos que o plano não suporta. Detectamos o modo pelo auth.json
-        # e omitimos -m completamente, deixando o Codex usar o padrão da conta.
-        chatgpt_mode = _codex_is_chatgpt_mode()
-        model_flag = f" -m {model}" if (model and not chatgpt_mode) else ""
+        model = model or default_model(_PROVIDER)
+        model_flag = f" -m {model}" if model else ""
         prompt_esc = prompt.replace('"', '\\"').replace("\n", "\\n")
         cmd = (
-            f'"{bin_}" exec "{prompt_esc}"{model_flag}'
-            f" --dangerously-bypass-approvals-and-sandbox"
-            f" -s workspace-write"
+            f'"{bin_}" exec --json "{prompt_esc}"{model_flag}'
+            f" --skip-git-repo-check"
+            f" -c \"approval_policy='never'\" -c \"sandbox_mode='read-only'\""
         )
-        return CLITransport(command=cmd, stream_json=False)
+        return CLITransport(command=cmd)
 
-    def test_connection(self) -> DiagnosticResult:
+    def workspace_flags(self, workspace: Path) -> str:
+        """Chat (MCP) e escrita so no workspace e nas camadas de Escrita do agente."""
+        def load(name: str) -> dict:
+            path = workspace / name
+            return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+        options = [
+            "sandbox_mode='workspace-write'",
+            "sandbox_workspace_write.network_access=true",   # git, npm etc., como nos outros
+            "project_doc_max_bytes=200000",
+        ]
+        hub = load(".mcp.json").get("mcpServers", {}).get("agent-hub")
+        if hub:
+            args = ", ".join(f"'{a}'" for a in hub["args"])
+            options += [
+                f"mcp_servers.agent-hub.command='{hub['command']}'",
+                f"mcp_servers.agent-hub.args=[{args}]",
+                "mcp_servers.agent-hub.env_vars=['AGENT_HUB_THREAD_ID', 'AGENT_HUB_IS_AGENT_REPLY', 'AGENT_HUB_SOCIAL']",
+                "mcp_servers.agent-hub.default_tools_approval_mode='approve'",
+                # So comeca com o chat pronto; sem isto, as vezes ele iniciava sem as ferramentas.
+                "mcp_servers.agent-hub.required=true",
+                "mcp_servers.agent-hub.startup_timeout_sec=60",
+                # Sem os nomes, ele gasta de 8 a 10 s procurando as ferramentas do chat.
+                "developer_instructions='No exec, chame direto tools.mcp__agent_hub__get_thread({thread_id}) e "
+                "tools.mcp__agent_hub__post_message({thread_id, content, notify}), sem procurar em ALL_TOOLS "
+                "nem comentar antes.'",
+            ]
+        dirs = "".join(f' --add-dir "{d}"' for d in load(".agent_hub.json").get("write_dirs", []))
+        return "".join(f' -c "{o}"' for o in options) + dirs
+
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         # Detecta modo de auth antes de qualquer outra coisa
         auth_info = _codex_auth_info()
         chatgpt_mode = _codex_is_chatgpt_mode()
@@ -164,8 +177,8 @@ class CodexCliAdapter(CLIAdapter):
                 suggestion="Crie sua chave em platform.openai.com/api-keys e salve acima, ou execute 'codex auth' para autenticar via ChatGPT.",
             )
 
-        bin_ = shutil.which("codex") or "codex"
-        cli_installed = bool(shutil.which("codex"))
+        bin_ = shutil.which(cli_path or "codex") or cli_path or "codex"
+        cli_installed = bool(shutil.which(bin_))
         cli_version = _get_cli_version(bin_) if cli_installed else None
         cli_note = (
             "" if cli_installed
@@ -192,7 +205,8 @@ class CodexCliAdapter(CLIAdapter):
                 auth_method="chatgpt_oauth",
                 cli_version=cli_version,
                 cli_path_used=bin_ if cli_installed else None,
-                models_available=["(padrão da conta — flag -m desabilitada em modo ChatGPT)"],
+                model_used=default_model(_PROVIDER),
+                models_available=[m.id for m in _chatgpt_models()],
             )
 
         def _fetch():
@@ -215,7 +229,7 @@ class CodexCliAdapter(CLIAdapter):
                 cli_version=cli_version,
                 cli_path_used=bin_ if cli_installed else None,
                 api_version="v1",
-                model_used=discovered[0].id if discovered else "gpt-4o",
+                model_used=discovered[0].id if discovered else None,
                 models_available=[m.id for m in discovered[:10]],
             )
         except urllib.error.HTTPError as exc:
@@ -259,10 +273,8 @@ class CodexCliAdapter(CLIAdapter):
 
     def list_models(self) -> list[ModelInfo]:
         if _codex_is_chatgpt_mode():
-            # Em modo ChatGPT OAuth o Codex usa o modelo padrão da conta.
-            # A flag -m não é passada, então a seleção de modelo não tem efeito.
-            return _CHATGPT_OAUTH_MODELS
+            return _chatgpt_models()
         api_key = os.environ.get("OPENAI_API_KEY", "")
         if api_key:
             return _fetch_models_from_api(api_key)
-        return _CHATGPT_OAUTH_MODELS
+        return []

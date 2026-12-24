@@ -16,13 +16,8 @@ from server.providers.base import (
     _get_cli_version,
     _measure,
     _read_http_error,
+    default_model,
 )
-
-_FALLBACK_MODELS = [
-    ModelInfo("claude-haiku-4-5-20251001", "Claude Haiku 4 — rápido, menos tokens"),
-    ModelInfo("claude-sonnet-4-6",         "Claude Sonnet 4 — equilibrado (padrão)"),
-    ModelInfo("claude-opus-4-7",           "Claude Opus 4 — mais capaz, mais tokens"),
-]
 
 _PROVIDER  = "anthropic"
 _TRANSPORT = "cli"
@@ -44,32 +39,38 @@ def read_claude_oauth_token() -> str | None:
 class ClaudeCliAdapter(CLIAdapter):
     provider = "anthropic"
     supports_model_discovery = True  # fetches live from Anthropic API
+    uses_claude_code = True
+    unset_model_label = "O padrão do Claude Code"
 
     @classmethod
     def cli_name(cls) -> str:
         return "claude"
 
     def build_transport(
-        self, prompt: str, model: str | None, cli_path: str | None = None
+        self, prompt: str | None, model: str | None, cli_path: str | None = None
     ) -> CLITransport:
+        """prompt None: fica aberto e recebe as mensagens pela entrada (ver live_agents)."""
         bin_ = cli_path or shutil.which("claude") or "claude"
+        model = model or default_model(_PROVIDER)
         model_flag = f" --model {model}" if model else ""
-        prompt_esc = prompt.replace('"', '\\"')
+        prompt_arg = ("--input-format stream-json" if prompt is None
+                      else '"' + prompt.replace('"', '\\"') + '"')
         cmd = (
-            f'"{bin_}" -p "{prompt_esc}"{model_flag}'
+            f'"{bin_}" -p {prompt_arg}{model_flag}'
             f" --permission-mode dontAsk --output-format stream-json --verbose"
+            f" --include-partial-messages"   # avisa quando a resposta comeca a ser escrita
         )
         return CLITransport(command=cmd)
 
     # ------------------------------------------------------------------ diag
 
-    def test_connection(self) -> DiagnosticResult:
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         # 1. Resolve binary
-        bin_ = shutil.which("claude") or "claude"
-        if not shutil.which("claude"):
+        bin_ = shutil.which(cli_path or "claude")
+        if not bin_:
             return DiagnosticResult(
                 ok=False, provider=_PROVIDER, transport=_TRANSPORT,
-                message="Claude Code CLI não encontrado no PATH.",
+                message=f"Claude Code CLI não encontrado em {cli_path or 'PATH'}.",
                 error_code="CLI_NOT_FOUND",
                 suggestion="Execute: npm install -g @anthropic-ai/claude-code",
             )
@@ -173,23 +174,24 @@ class ClaudeCliAdapter(CLIAdapter):
 
     def list_models(self) -> list[ModelInfo]:
         token = read_claude_oauth_token()
-        if not token:
-            return _FALLBACK_MODELS
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        if not token and not api_key:
+            return []
+        auth = {"Authorization": f"Bearer {token}"} if token else {"x-api-key": api_key}
         try:
             req = urllib.request.Request(
                 "https://api.anthropic.com/v1/models?limit=100",
-                headers={"Authorization": f"Bearer {token}", "anthropic-version": _API_VER},
+                headers={**auth, "anthropic-version": _API_VER},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read())
-            models = [
+            return [
                 ModelInfo(m["id"], m.get("display_name", m["id"]))
                 for m in data.get("data", [])
                 if m["id"].startswith("claude-")
             ]
-            return models or _FALLBACK_MODELS
         except Exception:
-            return _FALLBACK_MODELS
+            return []
 
     def auth_status(self) -> dict:
         token = read_claude_oauth_token()

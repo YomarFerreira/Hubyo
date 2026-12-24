@@ -20,16 +20,7 @@ from server.providers.base import (
 
 _PROVIDER  = "deepseek"
 _TRANSPORT = "cli"
-
-_DEEPSEEK_LABELS: dict[str, str] = {
-    "deepseek-chat":     "DeepSeek Chat (V3) — uso geral",
-    "deepseek-reasoner": "DeepSeek Reasoner (R1) — raciocínio avançado",
-}
-
-_DEEPSEEK_FALLBACK = [
-    ModelInfo("deepseek-chat",     _DEEPSEEK_LABELS["deepseek-chat"]),
-    ModelInfo("deepseek-reasoner", _DEEPSEEK_LABELS["deepseek-reasoner"]),
-]
+_BASE_URL  = "https://api.deepseek.com/anthropic"   # endereco compativel com o Claude Code
 
 _deepseek_model_cache: tuple[float, list[ModelInfo]] | None = None
 _MODEL_CACHE_TTL = 300
@@ -51,7 +42,7 @@ def _fetch_deepseek_models(api_key: str) -> list[ModelInfo]:
             data = json.loads(r.read())
 
         models = [
-            ModelInfo(m["id"], _DEEPSEEK_LABELS.get(m["id"], m["id"]))
+            ModelInfo(m["id"], m["id"])
             for m in data.get("data", [])
             if m.get("id")
         ]
@@ -61,12 +52,13 @@ def _fetch_deepseek_models(api_key: str) -> list[ModelInfo]:
     except Exception:
         pass
 
-    return _DEEPSEEK_FALLBACK
+    return []
 
 
 class DeepSeekCliAdapter(CLIAdapter):
     provider = "deepseek"
-    supports_model_discovery = True  # curated static list
+    supports_model_discovery = True
+    uses_claude_code = True
 
     @classmethod
     def key_env(cls) -> str:
@@ -77,31 +69,32 @@ class DeepSeekCliAdapter(CLIAdapter):
         return "claude"
 
     def build_transport(
-        self, prompt: str, model: str | None, cli_path: str | None = None
+        self, prompt: str | None, model: str | None, cli_path: str | None = None
     ) -> CLITransport:
+        """prompt None: fica aberto e recebe as mensagens pela entrada (ver live_agents)."""
         bin_ = cli_path or shutil.which("claude") or "claude"
-        model_flag = f" --model {model}" if model else " --model deepseek-chat"
-        prompt_esc = prompt.replace('"', '\\"')
+        model = self.first_model(model)
+        model_flag = f" --model {model}" if model else ""
+        prompt_arg = ("--input-format stream-json" if prompt is None
+                      else '"' + prompt.replace('"', '\\"') + '"')
         cmd = (
-            f'"{bin_}" -p "{prompt_esc}"{model_flag}'
-            f" --permission-mode dontAsk --output-format stream-json"
+            f'"{bin_}" -p {prompt_arg}{model_flag}'
+            f" --permission-mode dontAsk --output-format stream-json --verbose"
+            f" --include-partial-messages"
         )
         deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "")
-        return CLITransport(
-            command=cmd,
-            env_extras={
-                "ANTHROPIC_BASE_URL": "https://api.deepseek.com",
-                "ANTHROPIC_API_KEY": deepseek_key,
-            },
-        )
+        env = {"ANTHROPIC_BASE_URL": _BASE_URL, "ANTHROPIC_API_KEY": deepseek_key}
+        if model:   # tarefas auxiliares do Claude Code tambem precisam de um modelo do DeepSeek
+            env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
+        return CLITransport(command=cmd, env_extras=env)
 
-    def test_connection(self) -> DiagnosticResult:
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         # 1. Resolve base CLI (claude)
-        bin_ = shutil.which("claude") or "claude"
-        if not shutil.which("claude"):
+        bin_ = shutil.which(cli_path or "claude")
+        if not bin_:
             return DiagnosticResult(
                 ok=False, provider=_PROVIDER, transport=_TRANSPORT,
-                message="Claude Code CLI não encontrado (necessário para o DeepSeek).",
+                message=f"Claude Code CLI não encontrado em {cli_path or 'PATH'} (necessário para o DeepSeek).",
                 error_code="CLI_NOT_FOUND",
                 suggestion="Execute: npm install -g @anthropic-ai/claude-code",
             )
@@ -140,7 +133,7 @@ class DeepSeekCliAdapter(CLIAdapter):
                 cli_version=cli_version,
                 cli_path_used=bin_,
                 api_version="v1",
-                model_used=discovered[0].id if discovered else "deepseek-chat",
+                model_used=discovered[0].id if discovered else None,
                 models_available=[m.id for m in discovered],
             )
         except urllib.error.HTTPError as exc:
@@ -186,4 +179,4 @@ class DeepSeekCliAdapter(CLIAdapter):
         api_key = os.environ.get("DEEPSEEK_API_KEY", "")
         if api_key:
             return _fetch_deepseek_models(api_key)
-        return _DEEPSEEK_FALLBACK
+        return []

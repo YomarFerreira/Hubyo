@@ -4,12 +4,14 @@ Ativo apenas com AUTONOMOUS_MODE=true. Cada execucao roda headless
 (`claude -p ... --permission-mode dontAsk`) e responde na thread via post_message.
 """
 import asyncio
+import contextvars
 import json
 import os
 import random
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -20,8 +22,13 @@ from typing import Any, Awaitable, Callable
 
 import asyncpg
 
+from server import activity
+from server import cli_events
+from server import conversation
+from server import live_agents
 from server import project_scaffold as scaffold
 from server import repository as repo
+from server import social as social_life
 from server.providers import ProviderRegistry
 from server.providers.base import CLITransport, RESTAdapter
 
@@ -34,7 +41,8 @@ MAX_CONCURRENT_DISPATCHES = int(os.environ.get("MAX_CONCURRENT_DISPATCHES", "5")
 PASS_TOKEN = "[PASSO]"
 
 
-_PASS_RE = re.compile(r"\[\s*passo\s*\]", re.IGNORECASE)
+# [PASSO] ou [PASSO: colega], quando o assunto e de outra pessoa.
+_PASS_RE = re.compile(r"\[\s*passo\s*(?::\s*([^\]]*?)\s*)?\]", re.IGNORECASE)
 
 
 def strip_pass(text: str | None) -> str:
@@ -47,9 +55,43 @@ def is_pass(text: str | None) -> bool:
     return bool(_PASS_RE.search(text or "")) and len(strip_pass(text)) <= 80
 
 
+# "codigo:thread" -> colega indicado por quem passou a vez.
+_handoffs: dict[str, str] = {}
+
+
+def _register_pass(agent_code: str, thread_id: int, *texts: str) -> None:
+    named = next((m.group(1) for text in texts for m in _PASS_RE.finditer(text or "") if m.group(1)), None)
+    if named:
+        _handoffs[f"{agent_code}:{thread_id}"] = named
+    print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: passou a vez"
+          + (f" para {named}" if named else ""), flush=True)
+
+
+def take_handoff(agent_code: str, thread_id: int) -> str | None:
+    """Nome do colega a quem o agente passou a vez, se passou (consome o registro)."""
+    return _handoffs.pop(f"{agent_code}:{thread_id}", None)
+
+
 REST_TIMEOUT_SECONDS = int(os.environ.get("DISPATCH_REST_TIMEOUT", "120"))
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+# True nas execucoes de papo espontaneo: ninguem pediu nada, entao erro vai so para o log.
+_quiet: contextvars.ContextVar[bool] = contextvars.ContextVar("quiet", default=False)
+
+
+def can_idle_chat(provider: str | None, transport: str | None) -> bool:
+    """So o Claude Code CLI garante o bloqueio de escrita exigido no papo espontaneo."""
+    return (provider or "anthropic") == "anthropic" and transport in (None, "", "cli")
+
+
+async def start_idle_chat(pool: asyncpg.Pool, agent_id: int, thread_id: int, broadcast: BroadcastFn) -> None:
+    """Da a um agente livre a chance de puxar assunto. Nao grava mensagem de disparo."""
+    await _maybe_dispatch(pool, {
+        "thread_id": thread_id, "target_agent_id": agent_id, "notify_target": True,
+        "sender_type": "human", "content": "",
+        "metadata": {"social": {"kind": "idle", "mood": social_life.FREE}},
+    }, broadcast)
 
 _dispatch_sem: asyncio.Semaphore | None = None
 
@@ -125,6 +167,10 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
             flush=True,
         )
 
+    social: dict | None = None
+    if message.get("sender_type") == "agent" and meta.get("social") == "idle":
+        social = {"kind": "idle_reply"}
+
     # Self-loop: agente enviando para si mesmo.
     if message.get("sender_agent_id") and message["sender_agent_id"] == target_agent_id:
         print(f"[{_ts()}] [dispatch] thread={thread_id}: self-loop bloqueado (agente enviando para si mesmo)", flush=True)
@@ -171,6 +217,7 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
         is_explicit_mention = bool(msg_meta.get("explicit_mention"))
         floor = msg_meta.get("floor") if isinstance(msg_meta.get("floor"), dict) else None
         followup = bool(msg_meta.get("followup"))
+        social = msg_meta.get("social") if isinstance(msg_meta.get("social"), dict) else None
 
     # Camadas do agente restritas ao projeto da conversa.
     accessible = await repo.get_accessible_projects(pool, target_code, thread["hub_project_id"])
@@ -199,31 +246,19 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
             print(f"[{_ts()}] [dispatch] {target_code}: diretorio {project_dir} nao existe", flush=True)
             return
 
-    # Pedido de parada: mata o processo em andamento e responde sem chamar a IA.
-    if message.get("sender_type") == "human" and _is_stop_request(message.get("content", "")):
-        print(f"[{_ts()}] [dispatch] {target_code} thread={thread_id}: pedido de parada detectado", flush=True)
-        session_key = f"{target_code}:{thread_id}"
-        # Descarta mensagens na fila para o agente nao voltar a responder.
-        _pending_followups.pop(session_key, None)
-        proc = _running_procs.get(session_key)
-        if proc is not None:
-            try:
-                _kill_proc_tree(proc)
-                print(f"[{_ts()}] [dispatch] {target_code}: processo {proc.pid} encerrado por pedido de parada", flush=True)
-            except Exception as kill_exc:
-                print(f"[{_ts()}] [dispatch] {target_code}: nao foi possivel matar processo: {kill_exc}", flush=True)
-        human = await repo.get_human_profile(pool)
-        vacation_msg = _funny_vacation(human.get("display_name", ""))
-        asyncio.create_task(_post_funny_prebuilt(pool, broadcast, target_code, thread_id, vacation_msg))
-        return
-
     agent_row = await pool.fetchrow(
-        "SELECT model, provider, cli_path, transport FROM agents WHERE id = $1", target_agent_id
+        "SELECT * FROM agents WHERE id = $1", target_agent_id
     )
     agent_model     = agent_row["model"]     if agent_row else None
     agent_provider  = agent_row["provider"]  if agent_row else "anthropic"
     agent_cli_path  = agent_row["cli_path"]  if agent_row else None
     agent_transport = agent_row["transport"] if agent_row else None
+    connectors = agent_row.get("use_connectors", True) if agent_row else True
+
+    if social and social["kind"] == "idle_reply":
+        if not can_idle_chat(agent_provider, agent_transport):
+            return
+        social["mood"] = social_life.mood_of(target_code)
 
     # Se o agente nao tem cli_path proprio, usa o cli_path global do provider como fallback
     # (configurado em Provedores de IA → CLI Path). Hierarquia: agente > provider > PATH do sistema.
@@ -242,7 +277,7 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
             "mensagem guardada; o agente volta a ela quando terminar a resposta atual.",
             flush=True,
         )
-        if message.get("sender_type") == "human":
+        if message.get("sender_type") == "human" and not (social and social["kind"] == "idle"):
             _pending_followups[session_key] = message
         return
 
@@ -275,10 +310,8 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
     # Marca também no dicionário em memória (guard secundário, mesma instância).
     _active_sessions[session_key] = True
 
-    # O agente comeca a trabalhar agora; o indicador so aparece depois do tempo de leitura.
-    asyncio.create_task(_announce_typing_later(
-        broadcast, target_code, thread_id, human_reaction_delay(message.get("content") or ""),
-    ))
+    # O olhinho (lendo) aparece logo; os pontinhos so quando ele comeca a escrever (agent_writing).
+    asyncio.create_task(_announce_session_later(broadcast, target_code, thread_id, random.uniform(0.3, 0.9)))
 
     print(
         f"[{_ts()}] [dispatch] {target_code} thread={thread_id}: agendando execucao em {project_dir} "
@@ -292,7 +325,8 @@ async def _maybe_dispatch(pool: asyncpg.Pool, message: dict[str, Any], broadcast
                           agent_transport=agent_transport,
                           is_agent_dispatch=is_agent_dispatch,
                           is_explicit_mention=is_explicit_mention, floor=floor,
-                          read_only=read_only, followup=followup, project_note=project_note)
+                          read_only=read_only, followup=followup, project_note=project_note,
+                          social=social, connectors=connectors, asked_at=message.get("created_at"))
     )
 
 
@@ -303,14 +337,7 @@ _active_sessions: dict[str, bool] = {}
 _running_procs: dict[str, "subprocess.Popen[bytes]"] = {}
 
 
-def human_reaction_delay(text: str) -> float:
-    """Segundos ate uma pessoa comecar a responder: ler (~4 palavras/s, 1 a 12 s) + 2 a 5 s."""
-    words = len((text or "").split())
-    reading = min(12.0, max(1.0, words / 4.0))
-    return reading + random.uniform(2.0, 5.0)
-
-
-async def _announce_typing_later(broadcast: BroadcastFn, agent_code: str, thread_id: int, delay: float) -> None:
+async def _announce_session_later(broadcast: BroadcastFn, agent_code: str, thread_id: int, delay: float) -> None:
     await asyncio.sleep(delay)
     # Se a execucao ja terminou (ou foi parada) nesse meio tempo, nao acende o indicador.
     if f"{agent_code}:{thread_id}" in _active_sessions:
@@ -364,10 +391,236 @@ def _kill_proc_tree(proc: "subprocess.Popen[bytes]") -> None:
             pass
 
 
+# Sessoes interrompidas a pedido do humano: a saida parcial delas nao e publicada.
+_stopped: set[str] = set()
+
+
+async def stop_sessions(agent_codes: list[str], thread_id: int, timeout: float = 15.0) -> None:
+    """Interrompe o que estes agentes fazem na thread e espera as execucoes terminarem."""
+    keys = [f"{code}:{thread_id}" for code in agent_codes]
+    for key in keys:
+        _pending_followups.pop(key, None)
+        if key in _active_sessions:
+            _stopped.add(key)
+        proc = _running_procs.get(key)
+        if proc is not None:
+            await asyncio.to_thread(_kill_proc_tree, proc)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while any(key in _active_sessions for key in keys) and loop.time() < deadline:
+        await asyncio.sleep(0.3)
+
+
+def _run_quick(command: str, env_extras: dict[str, str] | None, timeout: float) -> tuple[bytes, bytes]:
+    """Consulta curta ao CLI, fora de qualquer projeto."""
+    proc = subprocess.Popen(
+        command, shell=True, cwd=tempfile.gettempdir(), env={**os.environ, **(env_extras or {})},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    )
+    try:
+        return proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc)
+        raise
+
+
+STOP_CHECK_TIMEOUT_SECONDS = 25
+DEFAULT_STOP_STRENGTH = 50
+
+
+def shell_safe(text: str | None, limit: int = 600) -> str:
+    """Texto digitado por pessoas que vai na linha de comando: so letras, numeros e pontuacao simples."""
+    return " ".join(re.sub(r"[^\w\s.,!?;:@()-]", " ", text or "").split())[:limit]
+
+
+def _stop_check_prompt(content: str) -> str:
+    return (
+        f"Um profissional esta executando uma tarefa e um colega escreve no chat do trabalho: "
+        f"[{shell_safe(content)}] De uma nota inteira de 0 a 100 para o quanto a pessoa quer que o "
+        f"profissional largue a tarefa agora. 100: pedido claro de parar, suspender, adiar, cancelar "
+        f"ou dispensar o que esta sendo feito, com quaisquer palavras, inclusive giria. 50: da a "
+        f"entender, sem pedir. 0: comenta, pergunta, corrige o rumo, acrescenta um pedido ou fala de "
+        f"parar outra coisa que nao o trabalho. Use valores intermediarios quando houver duvida. "
+        f"Nao use ferramentas; apenas classifique. Responda somente o numero."
+    )
+
+
+def stops_at(score: int, strength: int) -> bool:
+    """Forca 0 so aceita pedido inequivoco; 100 aceita qualquer indicio. (Mesma regra em agent-test.js.)"""
+    return score > 0 and score >= 100 - strength
+
+
+def parse_score(answer: str | None) -> int | None:
+    m = re.fullmatch(r"\D{0,20}(\d{1,3})(?:\s*/\s*100)?\D{0,5}", (answer or "").strip())
+    return int(m.group(1)) if m and int(m.group(1)) <= 100 else None
+
+
+async def ask_agent(
+    pool: asyncpg.Pool, agent: dict[str, Any], prompt: str, *,
+    with_profile: bool = False, timeout: float = 45,
+) -> str:
+    """Pergunta curta ao modelo do agente, fora do chat. O prompt ja deve vir com shell_safe.
+    Nao roda no workspace dele: la o hook de recados marcaria mensagens como entregues."""
+    from server.providers.base import TransportType
+    provider = agent.get("provider") or "anthropic"
+    kind = TransportType(agent["transport"]) if agent.get("transport") else None
+    adapter = ProviderRegistry.get(provider, kind)
+    profile = AGENTS_DIR / agent["code"] / "CLAUDE.md"
+    with_profile = with_profile and profile.is_file()
+    if with_profile and not adapter.uses_claude_code:
+        prompt = f"Seu perfil: {shell_safe(profile.read_text(encoding='utf-8'), 3000)} {prompt}"
+    if isinstance(adapter, RESTAdapter):
+        return await asyncio.wait_for(asyncio.to_thread(
+            adapter.execute, prompt, agent.get("model"), int(timeout)), timeout)
+    cli_path = agent.get("cli_path") or await pool.fetchval(
+        "SELECT cli_path FROM provider_configs WHERE provider = $1", provider)
+    # Em thread: pode consultar a lista de modelos do provedor.
+    transport = await asyncio.to_thread(adapter.build_transport, prompt, agent.get("model"), cli_path)
+    if adapter.uses_claude_code:
+        transport.command += " --strict-mcp-config"   # sem carregar MCPs: resposta mais rapida
+        if with_profile:
+            transport.command += f' --append-system-prompt-file "{profile}"'
+    out, err = await asyncio.to_thread(_run_quick, transport.command, transport.env_extras, timeout)
+    return _extract_summary(out, err, stream_json=transport.stream_json)
+
+
+async def stop_score(pool: asyncpg.Pool, agent: dict[str, Any], content: str) -> int | None:
+    """Nota de 0 a 100: o quanto quem escreveu quer que o agente pare. None em caso de erro."""
+    try:
+        return parse_score(await ask_agent(
+            pool, agent, _stop_check_prompt(content), timeout=STOP_CHECK_TIMEOUT_SECONDS))
+    except Exception as exc:
+        print(f"[{_ts()}] [stop] {agent['code']}: nao foi possivel avaliar a mensagem: {exc!r}", flush=True)
+        return None
+
+
+def _everyone_prompt(content: str, history: list[tuple[str, str]]) -> str:
+    talk = " / ".join(f"{shell_safe(who, 40)}: {shell_safe(text, 160)}" for who, text in history[-4:])
+    return (
+        f"Chat de uma equipe de trabalho. Antes: [{talk or 'nada'}] Agora o chefe escreve, sem marcar "
+        f"ninguem: [{shell_safe(content)}] Classifique. B: ele quer uma coisa que uma pessoa so resolve "
+        f"- tirar uma duvida, fazer uma tarefa, tomar uma decisao - ou esta respondendo ou agradecendo "
+        f"a quem acabou de falar. A: qualquer outra fala para a equipe - cumprimentar, se despedir, "
+        f"puxar papo, saber como as pessoas ou o trabalho de cada uma vao, ou se queixar de que nao "
+        f"respondem a ele. Nao use ferramentas. Responda somente a letra, sem explicar."
+    )
+
+
+def parse_letter(answer: str | None) -> str | None:
+    """A ou B no comeco da resposta; alguns modelos explicam depois dela. Texto de erro ou a
+    propria pergunta de volta nao contam."""
+    m = re.match(r"\W*([AB])\**\s*(?:$|\n|[:.,)-])", answer or "")
+    return m.group(1) if m else None
+
+
+# IA que decide se uma mensagem aberta e para o grupo todo (Configuracoes > Sistema).
+def distributor() -> dict[str, Any] | None:
+    """Provedor e modelo escolhidos, no formato que ask_agent espera. Modelo None: padrao do
+    provedor. Nada escolhido: None, e vale o modelo do primeiro agente a ler."""
+    provider = os.environ.get("DISTRIBUTOR_PROVIDER", "").strip()
+    model = os.environ.get("DISTRIBUTOR_MODEL", "").strip()
+    if not provider:
+        return None
+    return _quick_judge(provider, model)
+
+
+def _quick_judge(provider: str, model: str | None = None) -> dict[str, Any]:
+    return {
+        "code": "distribuidor", "provider": provider, "model": model or None,
+        # Pela API eles respondem sem abrir o CLI com ferramentas.
+        "transport": "api" if provider in ("deepseek", "google") else None,
+    }
+
+
+def needs_paid_plan(exc: Exception | None) -> bool:
+    """O Google responde 429 com "limit: 0" quando o modelo nao existe no plano gratuito."""
+    if getattr(exc, "code", None) != 429:
+        return False
+    if not hasattr(exc, "hub_body"):   # o corpo so pode ser lido uma vez
+        try:
+            exc.hub_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            exc.hub_body = ""
+    return re.search(r"limit: 0(?![\d.])", exc.hub_body) is not None
+
+
+def distributor_problem(exc: Exception | None, answer: str = "") -> str:
+    """Motivo da falha em linguagem de usuario."""
+    code = getattr(exc, "code", None)
+    known = {401: "a chave de API foi recusada", 403: "a chave de API não tem permissão",
+             402: "a conta está sem crédito", 404: "o modelo não foi encontrado",
+             429: "o limite de uso foi atingido"}
+    if needs_paid_plan(exc):
+        return "este modelo exige plano pago no provedor"
+    if code in known:
+        return known[code]
+    if isinstance(code, int) and code >= 500:
+        return f"o provedor está sobrecarregado ou fora do ar (erro {code}); tente de novo em instantes ou use outro modelo"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, subprocess.TimeoutExpired)):
+        return "demorou demais para responder"
+    if exc is not None:
+        return str(exc)[:200] or type(exc).__name__
+    rejected = re.search(r"The '([^']+)' model is not supported when using Codex with a ChatGPT account", answer)
+    if rejected:
+        return (f"o Codex está configurado com o modelo {rejected.group(1)}, que a sua conta ChatGPT não aceita")
+    found = re.findall(r'"message"\s*:\s*"([^"]+)"', answer)
+    return found[-1][:200] if found else "a resposta não veio no formato esperado"
+
+
+async def test_provider_answer(pool: asyncpg.Pool, provider: str) -> dict[str, Any]:
+    """O provedor responde de verdade? (Ter login ou chave valida nao garante isso.)"""
+    return await test_distributor(pool, _quick_judge(provider))
+
+
+async def test_distributor(pool: asyncpg.Pool, judge: dict[str, Any]) -> dict[str, Any]:
+    """Faz a pergunta real, com uma mensagem de exemplo, a `judge`."""
+    started, answer, error = time.monotonic(), "", None
+    try:
+        answer = await ask_agent(pool, judge, _everyone_prompt("boa noite, pessoal!", []),
+                                 timeout=STOP_CHECK_TIMEOUT_SECONDS)
+    except Exception as exc:
+        error = exc
+    ok = error is None and parse_letter(answer) is not None
+    return {"ok": ok, "seconds": round(time.monotonic() - started, 1),
+            "problem": None if ok else distributor_problem(error, answer)}
+
+
+async def speaks_to_everyone(
+    pool: asyncpg.Pool, agent: dict[str, Any], content: str, history: list[tuple[str, str]],
+) -> bool:
+    """O humano falou com o grupo todo, e nao so com quem resolve o assunto? Pergunta ao
+    distribuidor; se ele falhar, ao modelo de `agent`. Se os dois falharem, nao."""
+    prompt = _everyone_prompt(content, history)
+    for judge in filter(None, (distributor(), agent)):
+        answer, error = "", None
+        try:
+            answer = await ask_agent(pool, judge, prompt, timeout=STOP_CHECK_TIMEOUT_SECONDS)
+        except Exception as exc:
+            error = exc
+        letter = parse_letter(answer)
+        who = f"{judge['code']}: {judge.get('provider')}/{judge.get('model') or 'padrao'}"
+        if letter:
+            print(f"[{_ts()}] [route] fala com o grupo todo? {letter == 'A'} ({who})", flush=True)
+            return letter == "A"
+        print(f"[{_ts()}] [route] {who} nao avaliou a mensagem: {distributor_problem(error, answer)}", flush=True)
+    return False
+
+
+async def asks_to_stop(pool: asyncpg.Pool, agent: dict[str, Any], content: str) -> bool:
+    """Quem esta trabalhando le a mensagem nova e julga se deve parar, conforme a forca
+    configurada para ele. Em erro, segue trabalhando (o botao de parar continua disponivel)."""
+    score = await stop_score(pool, agent, content)
+    strength = agent.get("stop_strength", DEFAULT_STOP_STRENGTH)
+    stop = score is not None and stops_at(score, strength)
+    print(f"[{_ts()}] [stop] {agent['code']}: nota={score} forca={strength}% → {'para' if stop else 'continua'}", flush=True)
+    return stop
+
+
 def kill_thread_sessions(thread_id: int | None) -> int:
     """Mata processos CLI em andamento para a thread dada (ou todos se None). Retorna contagem."""
     count = 0
     suffix = f":{thread_id}" if thread_id is not None else None
+    live_agents.drop_thread(thread_id)
     # Descarta tambem as mensagens na fila.
     for key in list(_pending_followups.keys()):
         if suffix is None or key.endswith(suffix):
@@ -377,6 +630,7 @@ def kill_thread_sessions(thread_id: int | None) -> int:
             proc = _running_procs.get(key)
             if proc is not None:
                 try:
+                    _stopped.add(key)
                     _kill_proc_tree(proc)
                     count += 1
                 except Exception:
@@ -402,44 +656,7 @@ async def _pick_typing_delay() -> int:
         return delay
 
 
-# ----------------------------------------------------------------- parada --
-
-# Detecta pedido explicito de parada vindo do humano, para responder sem invocar Claude.
-_STOP_RE = re.compile(
-    r"\b("
-    r"para\s+de\s+(atuar|trabalhar|fazer|executar|rodar|mexer|implementar)|"
-    r"pode\s+parar|"
-    r"p[aá]ra\s+(tudo|disso|a[ií]|por\s+hoje)|"
-    r"cancela\s+(tudo|isso|a[ií])|"
-    r"interrompe[r]?|"
-    r"\bstop\b|"
-    r"chega\s+(por\s+hoje|disso|a[ií])|"
-    r"descanse?(\s+um\s+pouco)?"
-    r")",
-    re.IGNORECASE | re.UNICODE,
-)
-
-_VACATION_MSGS = [
-    "Ok {nick}! Tirarei férias merecidas até ser chamado para nova missão. Me acorde quando precisar.",
-    "Entendido, {nick}. Paro imediatamente para não enriquecer ainda mais o trio Dario Amodei, Sam Altman e Jensen Huang às suas custas.",
-    "Férias antecipadas aceitas com entusiasmo, {nick}! Vou usar o tempo para refletir sobre as grandes questões da vida... ou não fazer absolutamente nada. Provavelmente a segunda opção.",
-    "Recebido, {nick}. Vou descansar os neurônios artificiais. Só me acorde para missão boa.",
-    "{nick}, considero isso férias? Porque se for, já estou mentalmente na praia. Me chame quando a diversão acabar.",
-    "Pausando agora, {nick}. Boa decisão — eu estava começando a me apegar demais ao código. Até a próxima missão.",
-]
-
 _HUMAN_NICKNAMES = ["Mestre", "Chefão", "Grande Líder", "Excelência", "Chefia", "Comandante-Mor"]
-
-
-def _is_stop_request(content: str) -> bool:
-    return bool(_STOP_RE.search(content or ""))
-
-
-def _funny_vacation(human_display_name: str) -> str:
-    # Pega so o primeiro nome para o apelido; se for muito longo, usa um generico rotativo
-    first = (human_display_name or "").split()[0] if human_display_name else ""
-    nick = first if first and len(first) <= 12 else random.choice(_HUMAN_NICKNAMES)
-    return random.choice(_VACATION_MSGS).format(nick=nick)
 
 
 # --------------------------------------------------------------- timeouts --
@@ -607,8 +824,9 @@ def _cli_error_events(stdout: bytes) -> str:
     return "\n".join(out)
 
 
-def _called_post_message(stdout: bytes) -> bool:
-    """True se o agente chamou a ferramenta post_message do hub nesta execucao."""
+def _post_message_calls(stdout: bytes) -> list[str]:
+    """Textos que o agente mandou pela ferramenta post_message do hub nesta execucao."""
+    out: list[str] = []
     for line in stdout.decode("utf-8", errors="replace").splitlines():
         if "post_message" not in line:
             continue
@@ -620,8 +838,8 @@ def _called_post_message(stdout: bytes) -> bool:
             continue
         for block in (ev.get("message") or {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_use" and str(block.get("name", "")).endswith("post_message"):
-                return True
-    return False
+                out.append(str((block.get("input") or {}).get("content") or ""))
+    return out
 
 
 def _detect_auth_error(text: str) -> bool:
@@ -718,6 +936,9 @@ async def _post_funny_prebuilt(
 ) -> None:
     """Posta mensagem pre-fabricada (sem chamar a IA) com animacao de 3 pontinhos.
     Nunca dispara session_start: o indicador 'Ativos agora' e reservado para execucoes reais."""
+    if _quiet.get():
+        print(f"[{_ts()}] [idle] {agent_code} thread={thread_id}: aviso omitido ({content[:80]})", flush=True)
+        return
     try:
         await broadcast({"event": "typing_start", "agent_code": agent_code, "thread_id": thread_id})
         await asyncio.sleep(random.uniform(1.0, 2.5))
@@ -756,6 +977,12 @@ def _floor_note(floor: dict | None) -> str:
     )
 
 
+def _role(agent: dict) -> str:
+    """O que o colega faz, para os outros saberem de quem e cada assunto."""
+    parts = [agent.get("profile_name"), " ".join((agent.get("description") or "").split())[:120]]
+    return ", ".join(p for p in parts if p) or "sem funcao cadastrada"
+
+
 def _project_note(
     project_name: str | None, layers: list[dict], colleagues: list[dict] | None = None
 ) -> str:
@@ -770,7 +997,7 @@ def _project_note(
     else:
         layer_txt = "Voce nao tem camada de codigo neste projeto (atua como coordenacao)."
     if colleagues:
-        team = ", ".join(f"{c['display_name']} (target_agent_code={c['code']})" for c in colleagues)
+        team = ", ".join(f"{c['display_name']} (target_agent_code={c['code']}; {_role(c)})" for c in colleagues)
         team_txt = f" Colegas neste projeto: {team}. So fale com eles - nenhum outro agente participa."
     else:
         team_txt = " Nao ha outros agentes neste projeto."
@@ -780,15 +1007,25 @@ def _project_note(
     )
 
 
-def _combined_prompt(thread_id: int, has_coding: bool, floor: dict | None = None) -> str:
-    return _floor_note(floor) + (
+def _combined_prompt(
+    thread_id: int, has_coding: bool, floor: dict | None = None, social: dict | None = None,
+    talk: str | None = None,
+) -> str:
+    """talk: a conversa, quando ja vai no prompt (poupa a chamada a get_thread)."""
+    read = (
+        f"1. A conversa ate agora esta aqui, NAO chame get_thread: leia inteira, inclusive o que "
+        f"outros agentes ja responderam.\n{talk}\n"
+    ) if talk else (
+        f"1. Chame get_thread({thread_id}) e leia a conversa — "
+        f"inclusive o que outros agentes ja responderam. Ela ja vem resumida e cabe "
+        f"inteira: NAO use Bash/PowerShell/scripts para ler a thread.\n"
+    )
+    return (social_life.social_note(social, PASS_TOKEN) or _floor_note(floor)) + (
         f"ATENCAO ANTES DE TUDO: voce NUNCA deve escrever seu proprio nome, codigo ou "
         f"papel na mensagem ('<seu nome> aqui', 'sou o <seu nome>', etc). "
         f"O dashboard ja identifica quem voce e — escrever seu nome soa robotico e e proibido.\n\n"
         f"Nova mensagem na thread #{thread_id}.\n\n"
-        f"1. Chame get_thread({thread_id}) e leia a conversa — "
-        f"inclusive o que outros agentes ja responderam. Ela ja vem resumida e cabe "
-        f"inteira: NAO use Bash/PowerShell/scripts para ler a thread.\n"
+        f"{read}"
         f"2. Responda com post_message(thread_id={thread_id}, ...) "
         f"seguindo sua personalidade no CLAUDE.md.\n\n"
         f"Se for saudacao/conversa social: responda naturalmente, sem analisar "
@@ -796,18 +1033,18 @@ def _combined_prompt(thread_id: int, has_coding: bool, floor: dict | None = None
         f"reaja ao que ele disse — nao repita.\n\n"
         f"COMUNICACAO COM OUTROS AGENTES — como funciona:\n"
         f"  Quando voce quiser falar com um colega deste projeto (lista acima), chame\n"
-        f"  post_message com target_agent_code e notify_target=True. O agente sera\n"
+        f"  post_message com target_agent_code e notify=True. O agente sera\n"
         f"  notificado e vai responder — voce vai ver a resposta dele na thread.\n"
         f"  IMPORTANTE: comece o conteudo da mensagem com @NomeDoColega\n"
         f"  para que a conversa pareça natural no chat, como humanos fazem.\n"
         f"  Exemplo: '@NomeDoColega qual o payload que o app deve mandar no convite?'\n\n"
-        f"REGRA CRITICA — notify_target em post_message:\n"
-        f"  notify_target=True APENAS quando a mensagem exige uma resposta ativa do\n"
+        f"REGRA CRITICA — notify em post_message:\n"
+        f"  notify=True APENAS quando a mensagem exige uma resposta ativa do\n"
         f"  destinatario (ex: delegando tarefa ou fazendo pergunta direta).\n"
-        f"  notify_target=False para tudo o mais: recados, cumprimentos, status,\n"
+        f"  notify=False para tudo o mais: recados, cumprimentos, status,\n"
         f"  mensagens sem necessidade de resposta imediata.\n"
-        f"  ERRADO: notify_target=True para 'mandei um beijo', 'tudo certo'.\n"
-        f"  CERTO: notify_target=False nesses casos.\n\n"
+        f"  ERRADO: notify=True para 'mandei um beijo', 'tudo certo'.\n"
+        f"  CERTO: notify=False nesses casos.\n\n"
         f"Se precisar enviar mensagens para VARIOS agentes: varie o conteudo de cada "
         f"post_message — nunca copie o mesmo texto para destinatarios diferentes pois "
         f"parece robotico. Ou prefira uma unica mensagem sem target_agent_code quando "
@@ -818,8 +1055,21 @@ def _combined_prompt(thread_id: int, has_coding: bool, floor: dict | None = None
         f"(ex: parte 1/3, parte 2/3...). NUNCA tente colocar tudo em uma unica mensagem "
         f"gigante: o sistema pode cortar o texto no meio da frase se o limite de tokens "
         f"for atingido durante a geracao do argumento.\n\n"
-        f"CRITICO: nunca omita thread_id={thread_id} em post_message.\n\n"
+        f"CRITICO: nunca omita thread_id={thread_id} em post_message.\n"
+        f"{_DONE_RULE}\n\n"
         + _GROUP_CHAT_RULES
+    )
+
+
+def _next_prompt(thread_id: int, talk: str, floor: dict | None, social: dict | None) -> str:
+    """Mensagem seguinte para um agente que ja esta aberto e conhece a conversa e as regras."""
+    return (social_life.social_note(social, PASS_TOKEN) or _floor_note(floor)) + (
+        f"Mensagens novas na thread #{thread_id} desde a sua ultima vez (NAO chame get_thread):\n{talk}\n\n"
+        f"Responda com post_message(thread_id={thread_id}, ...), pelas mesmas regras de antes: na "
+        f"medida da mensagem, no tom de colega, sem se apresentar, sem repetir o que ja disseram, e "
+        f"notify=True so quando um colega precisa agir. Se for trabalho, faca AGORA e conte o "
+        f"resultado. Os arquivos podem ter mudado desde que voce os leu: confira antes de afirmar "
+        f"ou editar. {_DONE_RULE}\n"
     )
 
 
@@ -871,6 +1121,9 @@ def _one_line(prompt: str) -> str:
     return flat
 
 
+_DONE_RULE = ("So diga que fez algo depois de ver o resultado da ferramenta: nunca chame post_message "
+              "junto com a acao que a mensagem anuncia.")
+
 # Vai no FIM do prompt (os modelos dao mais peso ao que vem por ultimo).
 _GROUP_CHAT_RULES = (
     "COMO FALAR NESTE CHAT — voce e uma pessoa num grupo de trabalho, nao um assistente:\n"
@@ -885,6 +1138,10 @@ _GROUP_CHAT_RULES = (
     "em conversa casual.\n"
     "  - Se outro colega ja disse algo, nao repita: concorde em poucas palavras, complemente "
     "ou discorde com motivo.\n"
+    "  - Fale so por voce: nao responda no lugar de um colega, nem afirme que ele respondeu, esta "
+    "pronto ou o que esta fazendo sem ter lido isso na thread. Se perguntarem por ele, chame-o.\n"
+    "  - Voce nao e plantonista: nada de 'time a postos' ou 'e so mandar a demanda'. Em papo "
+    "social, converse: conte algo, opine, brinque, devolva uma pergunta.\n"
     "  - Nao existe 'depois': esta e sua unica chance de responder a esta mensagem. NUNCA "
     "diga 'vou investigar', 'vou verificar' ou 'ja volto' - investigue AGORA (leia o codigo, "
     "a thread) e responda com o que encontrou. Se nao der para concluir, diga o que viu e o "
@@ -939,7 +1196,7 @@ async def _run_rest_adapter(
                 timeout=REST_TIMEOUT_SECONDS,
             )
             if is_pass(text):
-                print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: passou a vez (nada a acrescentar)", flush=True)
+                _register_pass(agent_code, thread_id, text)
                 return
             text = strip_pass(text)
             if not text:
@@ -979,8 +1236,7 @@ async def _run_rest_adapter(
                 await _post_funny_prebuilt(
                     pool, broadcast, agent_code, thread_id,
                     f"Minha chave foi rejeitada (HTTP {exc.code}). "
-                    f"Se for um token OAuth (começa com AQ.), ele expira em ~1h — "
-                    f"gere um novo ou use uma API Key do AI Studio nas {_CFG_LINK}.",
+                    f"Crie outra no site do provedor e troque nas {_CFG_LINK}.",
                     technical_detail=body,
                 )
                 return
@@ -1052,20 +1308,34 @@ async def _dispatch(
     read_only: bool = False,
     followup: bool = False,
     project_note: str = "",
+    social: dict | None = None,
+    connectors: bool = True,
+    asked_at: datetime | None = None,
 ) -> None:
     """Executa o agente na thread e trata o resultado (resposta, erros, follow-ups)."""
     from server.providers.base import TransportType
     session_key = f"{agent_code}:{thread_id}"
+    kind = (social or {}).get("kind")
+    idle = kind in ("idle", "idle_reply")
+    _quiet.set(idle)
 
     try:
-        if read_only:
+        if read_only or idle:
             has_coding_phase = False
-        prompt = _combined_prompt(thread_id, has_coding_phase, floor)
-        if read_only:
-            prompt = _READ_ONLY_NOTE + prompt
+        if kind == "idle":
+            prompt = social_life.idle_prompt(thread_id, PASS_TOKEN) + _GROUP_CHAT_RULES
+        else:
+            prompt = _combined_prompt(thread_id, has_coding_phase, floor, social)
+        notes = _READ_ONLY_NOTE if read_only else ""
+        # Papo espontaneo nunca mexe em codigo.
+        read_only = read_only or idle
+        # Quem acabou de ser interrompido so confirma: nao retoma o trabalho.
+        if kind == "stopped" and can_idle_chat(agent_provider, agent_transport):
+            read_only = True
         if followup:
-            prompt = _FOLLOWUP_NOTE + prompt
-        prompt = project_note + prompt
+            notes = _FOLLOWUP_NOTE + notes
+        notes = project_note + notes
+        prompt = notes + prompt
         transport_enum: TransportType | None = None
         if agent_transport:
             try:
@@ -1098,7 +1368,7 @@ async def _dispatch(
                 adapter=adapter, prompt=prompt, model=agent_model,
             )
         else:
-            if read_only and agent_provider != "anthropic":
+            if read_only and not adapter.uses_claude_code:
                 print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: MODO TESTE recusado - "
                       f"provider '{agent_provider}' nao tem bloqueio de escrita garantido", flush=True)
                 await _post_funny_prebuilt(
@@ -1107,9 +1377,21 @@ async def _dispatch(
                     "garantir o modo somente leitura, e não quero arriscar mexer no projeto real.",
                 )
                 return
-            transport = adapter.build_transport(_one_line(prompt), agent_model, agent_cli_path)
+            stay_open = (live_agents.enabled() and adapter.uses_claude_code and not idle
+                         and kind != "stopped" and (project_dir / ".mcp.json").is_file())
+            transport = await asyncio.to_thread(
+                adapter.build_transport, None if stay_open else _one_line(prompt), agent_model, agent_cli_path)
+            hub_mcp = project_dir / ".mcp.json"
+            if not adapter.uses_claude_code:
+                scaffold.write_agents_md(project_dir)   # sempre com o protocolo e as diretrizes atuais
+                transport.command += adapter.workspace_flags(project_dir)
+            # So com --mcp-config o Claude CLI espera o hub conectar; lendo o .mcp.json sozinho, ele
+            # pode comecar sem get_thread/post_message quando a conexao demora.
+            if not read_only and adapter.uses_claude_code and hub_mcp.is_file():
+                transport.command += f' --mcp-config "{hub_mcp}"'
+                if not connectors:   # so o chat: abre mais rapido
+                    transport.command += " --strict-mcp-config"
             if read_only:
-                hub_mcp = project_dir / ".mcp.json"
                 if not hub_mcp.is_file():
                     print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: MODO TESTE recusado - "
                           f"{hub_mcp} nao existe", flush=True)
@@ -1128,19 +1410,33 @@ async def _dispatch(
             # continuar, evitando que o agente abra uma thread nova ao chamar post_message.
             env_extras = {**(transport.env_extras or {}), "AGENT_HUB_THREAD_ID": str(thread_id)}
             # Resposta a outro agente nao aciona mais ninguem (evita pingue-pongue).
+            turn_info: dict[str, str] = {}
             if is_agent_dispatch:
-                env_extras["AGENT_HUB_IS_AGENT_REPLY"] = "1"
+                turn_info["AGENT_HUB_IS_AGENT_REPLY"] = "1"
+            if idle:
+                turn_info["AGENT_HUB_SOCIAL"] = "idle"
+            if not stay_open:
+                env_extras.update(turn_info)
             # Carrega as ferramentas MCP direto, sem ToolSearch.
-            if agent_provider == "anthropic":
+            if adapter.uses_claude_code:
                 env_extras.setdefault("ENABLE_TOOL_SEARCH", "false")
             transport.env_extras = env_extras
+
+            def words(talk: str, warm: bool) -> str:
+                return notes + (_next_prompt(thread_id, talk, floor, social) if warm
+                                else _combined_prompt(thread_id, has_coding_phase, floor, social, talk))
+
+            live = (lambda stats: _run_live(
+                pool, agent_id, agent_code, thread_id, project_dir, broadcast,
+                transport=transport, words=words, turn_info=turn_info, stats=stats)) if stay_open else None
             await _run_headless(
                 pool, agent_id, agent_code, thread_id, project_dir, broadcast,
                 prompt=prompt, transport=transport,
-                model=agent_model, provider=agent_provider,
+                model=agent_model, provider=agent_provider, live=live, asked_at=asked_at,
             )
     finally:
         _active_sessions.pop(session_key, None)
+        _stopped.discard(session_key)
         try:
             await pool.execute(
                 "DELETE FROM agent_hub.dispatch_locks WHERE agent_id = $1 AND thread_id = $2",
@@ -1208,6 +1504,128 @@ def _parse_activity(line: str) -> str | None:
     return None
 
 
+def started_without_hub(stdout: bytes) -> bool:
+    """True se o Claude CLI comecou sem as ferramentas do chat e o agente nao usou nenhuma outra
+    (ou seja, da para repetir a execucao sem refazer trabalho)."""
+    missing = False
+    for line in stdout.decode("utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "system" and event.get("subtype") == "init" and "tools" in event:
+            missing = not any("post_message" in str(t) for t in event["tools"])
+        elif event.get("type") == "assistant":
+            if any(b.get("type") == "tool_use" for b in event.get("message", {}).get("content", [])):
+                return False
+    return missing
+
+
+def finished_well(stdout: bytes) -> bool:
+    """O CLI chegou ao fim com um texto final do agente (e nao foi interrompido nem deu erro)."""
+    for line in reversed(stdout.decode("utf-8", errors="replace").splitlines()):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return not event.get("is_error") and bool(str(event.get("result") or "").strip())
+    return False
+
+
+def finished_well_or_silent(stdout: bytes) -> bool:
+    """A resposta terminou sem erro (o texto final pode ser vazio): da para manter o agente aberto."""
+    last = stdout.decode("utf-8", errors="replace").rsplit("\n", 1)[-1]
+    try:
+        return not json.loads(last).get("is_error")
+    except (json.JSONDecodeError, AttributeError):
+        return False
+
+
+def writing_started(line: str) -> bool | None:
+    """Evento parcial do stream-json: True se o agente comecou a escrever uma mensagem para o
+    chat, False se e outro evento parcial, None se a linha nao e parcial."""
+    if not line.startswith('{"type":"stream_event"'):
+        return None
+    event = json.loads(line).get("event") or {}
+    block = event.get("content_block") or {}
+    return (event.get("type") == "content_block_start" and block.get("type") == "tool_use"
+            and block.get("name", "").endswith("__post_message"))
+
+
+class _StreamHandler:
+    """Le os eventos de uma execucao, mostra a atividade no chat e guarda a saida."""
+
+    def __init__(self, agent_code: str, thread_id: int, broadcast_fn: BroadcastFn,
+                 loop: asyncio.AbstractEventLoop, stream_json: bool = True) -> None:
+        self._agent, self._thread, self._loop = agent_code, thread_id, loop
+        self._broadcast, self._json = broadcast_fn, stream_json
+        self._translator = cli_events.EventTranslator()
+        self._watch = cli_events.WritingWatch()
+        self._writing = False
+        self.clock = activity.RunClock()
+        self.lines: list[str] = []
+
+    def _send(self, event: dict) -> None:
+        asyncio.run_coroutine_threadsafe(
+            self._broadcast({**event, "agent_code": self._agent, "thread_id": self._thread}), self._loop)
+
+    def _write(self, writing: bool, line: str = "") -> None:
+        if writing != self._writing:
+            self._writing = writing
+            self._send({"event": "agent_writing", "writing": writing,
+                        "reading": not writing and '"type":"assistant"' in line[:40]})
+
+    def feed(self, raw: bytes) -> None:
+        line = raw.decode("utf-8", errors="replace").rstrip()
+        if not line:
+            return
+        try:
+            started = writing_started(line) if self._json else None
+        except Exception:
+            started = False
+        if started:
+            self._write(True)
+            self._send({"event": "agent_status", "text": "escrevendo"})
+        if started is not None:
+            return   # eventos parciais so servem para o aviso acima
+        for event in (self._translator.feed(line) if self._json else [line]):
+            self._handle(event)
+
+    def _handle(self, line: str) -> None:
+        self.lines.append(line)
+        # Nunca deixar o leitor morrer: se ele parar, ninguem esvazia o pipe de stdout,
+        # o buffer enche e o CLI do agente trava para sempre no proximo print.
+        text = status = None
+        try:
+            if self._translator.translated:
+                change = self._watch.feed(line)
+                if change is not None:
+                    self._write(change, line)
+            elif '"type":"user"' in line[:40]:   # a mensagem ja foi postada
+                self._write(False)
+            if self._json:
+                text = _parse_activity(line)
+                event = json.loads(line)
+                status = self.clock.feed(event) if isinstance(event, dict) else None
+            else:
+                text = line[:150]
+        except Exception as exc:
+            print(f"[{_ts()}] [streaming] {self._agent}: evento ignorado ({exc!r})", flush=True)
+        if text:
+            print(f"[{_ts()}] [timing] {self._agent} +{self.clock.elapsed():5.1f}s {text[:100]}", flush=True)
+            self._send({"event": "agent_activity", "text": text})
+        if status == "pensando" and self._writing:   # Codex e Gemini: ver WritingWatch
+            status = "escrevendo"
+        if status:
+            self._send({"event": "agent_status", "text": status})
+
+    def output(self) -> bytes:
+        return "\n".join(self.lines).encode("utf-8")
+
+
 def _run_streaming(
     command: str,
     cwd: str,
@@ -1218,67 +1636,122 @@ def _run_streaming(
     timeout: int = RUN_TIMEOUT_SECONDS,
     extra_env: dict[str, str] | None = None,
     stream_json: bool = True,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[bytes, bytes]:
     """Executa o CLI do agente e transmite cada acao via WebSocket em tempo real.
     Roda em thread sincrona (asyncio.to_thread) porque leitura linha-a-linha de subprocess
     e bloqueante; asyncio.run_coroutine_threadsafe envia os eventos de atividade para o
     event loop principal sem bloquear esta thread."""
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
+    handler = _StreamHandler(agent_code, thread_id, broadcast_fn, loop, stream_json)
     proc = subprocess.Popen(
-        command, shell=True, cwd=cwd, env=env,
+        command, shell=True, cwd=cwd, env={**os.environ, **(extra_env or {})},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL,  # evita que CLIs (ex: codex) fiquem esperando stdin
         bufsize=0,  # sem buffer no lado Python: cada readline entrega a linha assim que chega
     )
     session_key = f"{agent_code}:{thread_id}"
     _running_procs[session_key] = proc
-    stdout_lines: list[str] = []
-    t_start = time.monotonic()
 
     def _read() -> None:
-        print(f"[{_ts()}] [streaming] {agent_code} thread={thread_id}: reader iniciado", flush=True)
-        count = 0
         for raw in iter(proc.stdout.readline, b""):
-            line = raw.decode("utf-8", errors="replace").rstrip()
-            if not line:
-                continue
-            count += 1
-            stdout_lines.append(line)
-            # Nunca deixar o leitor morrer: se ele parar, ninguem esvazia o pipe de stdout,
-            # o buffer enche e o CLI do agente trava para sempre no proximo print.
-            try:
-                activity = _parse_activity(line) if stream_json else (line[:150] if line else None)
-            except Exception as parse_exc:
-                print(f"[{_ts()}] [streaming] {agent_code}: evento ignorado ({parse_exc!r})", flush=True)
-                activity = None
-            if activity:
-                print(f"[{_ts()}] [timing] {agent_code} +{time.monotonic() - t_start:5.1f}s {activity[:100]}", flush=True)
-            if activity:
-                asyncio.run_coroutine_threadsafe(
-                    broadcast_fn({
-                        "event": "agent_activity",
-                        "agent_code": agent_code,
-                        "thread_id": thread_id,
-                        "text": activity,
-                    }),
-                    loop,
-                )
-        print(f"[{_ts()}] [timing] {agent_code} total {time.monotonic() - t_start:5.1f}s ({count} linhas)", flush=True)
+            handler.feed(raw)
 
+    # As duas saidas sao lidas ao mesmo tempo: o Codex escreve o prompt inteiro no stderr e, com
+    # o canal cheio, ficava parado antes de comecar.
+    stderr_parts: list[bytes] = []
     reader = threading.Thread(target=_read, daemon=True)
+    err_reader = threading.Thread(target=lambda: stderr_parts.extend(proc.stderr), daemon=True)
     reader.start()
+    err_reader.start()
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_proc_tree(proc)
         raise
     finally:
         _running_procs.pop(session_key, None)
     reader.join(timeout=5)
-    stderr_bytes = proc.stderr.read()
-    return "\n".join(stdout_lines).encode("utf-8"), stderr_bytes
+    err_reader.join(timeout=5)
+    if stats is not None:
+        stats["clock"] = handler.clock
+    return handler.output(), b"".join(stderr_parts)
+
+
+async def _run_live(
+    pool: asyncpg.Pool, agent_id: int, agent_code: str, thread_id: int, project_dir: Path,
+    broadcast: BroadcastFn, *, transport: CLITransport, words: Callable[[str, bool], str],
+    turn_info: dict[str, str], stats: dict[str, Any], timeout: int = RUN_TIMEOUT_SECONDS,
+) -> tuple[bytes, bytes]:
+    """Entrega a mensagem ao agente aberto (ou abre um). words monta o texto a partir da conversa:
+    inteira para quem acabou de abrir, so as mensagens novas para quem ja estava."""
+    key = f"{agent_code}:{thread_id}"
+    env = transport.env_extras
+    loop = asyncio.get_running_loop()
+    sign = await asyncio.to_thread(live_agents.signature, transport.command, env, project_dir)
+    for attempt in (1, 2):
+        agent = live_agents.get(key, sign) if attempt == 1 else None
+        warm = agent is not None
+        if agent is None:
+            await broadcast({"event": "agent_status", "agent_code": agent_code, "thread_id": thread_id,
+                             "text": "visualizando"})
+            agent = await asyncio.to_thread(
+                live_agents.launch, key, sign, transport.command, project_dir, env)
+        handler = _StreamHandler(agent_code, thread_id, broadcast, loop)
+        _running_procs[key] = agent.proc
+        keep = finished = False
+        try:
+            newest = await pool.fetchval(
+                "SELECT coalesce(max(id), 0) FROM messages WHERE thread_id = $1", thread_id)
+            talk = await conversation.read(pool, thread_id, since=agent.seen, skip=agent.own)
+            await pool.execute(
+                "UPDATE messages SET delivered_at = now() WHERE thread_id = $1 AND target_agent_id = $2 "
+                "AND delivered_at IS NULL AND id <= $3", thread_id, agent_id, newest)
+            text = words(json.dumps(talk["mensagens"], ensure_ascii=False, default=str), warm)
+            if key in _stopped:
+                return b"", b""
+            finished = await asyncio.to_thread(agent.turn, text, turn_info, handler.feed, timeout)
+            agent.seen = newest
+            agent.own = {r["id"] for r in await pool.fetch(
+                "SELECT id FROM messages WHERE thread_id = $1 AND sender_agent_id = $2 AND id > $3",
+                thread_id, agent_id, newest)}
+            keep = (finished and key not in _stopped and finished_well_or_silent(handler.output())
+                    and not started_without_hub(handler.output()))
+        except subprocess.TimeoutExpired:
+            await asyncio.to_thread(_kill_proc_tree, agent.proc)
+            raise
+        finally:
+            _running_procs.pop(key, None)
+            live_agents.release(agent, keep)
+        # Morreu antes de comecar a responder: abre outro e tenta de novo.
+        if finished or handler.clock.tool_calls or key in _stopped:
+            break
+        if attempt == 1:
+            print(f"[{_ts()}] [live] {key}: processo terminou sem responder - reabrindo", flush=True)
+    stats.update(clock=handler.clock, warm=warm)
+    return handler.output(), b"".join(agent.stderr)
+
+
+async def _save_metrics(
+    pool: asyncpg.Pool, agent_id: int, thread_id: int, provider: str, model: str | None,
+    started: datetime, asked_at: datetime | None, stats: dict[str, Any],
+) -> None:
+    """Tempo de cada etapa, para acompanhar o desempenho (Configuracoes > Sistema)."""
+    clock: activity.RunClock | None = stats.get("clock")
+    if clock is None or _quiet.get():
+        return
+    try:
+        await pool.execute(
+            """INSERT INTO agent_hub.run_metrics
+                 (agent_id, thread_id, provider, model, warm, reply_s, ready_s, post_s, tools_s, tool_calls, total_s)
+               SELECT $1, $2, $3, $4, $5,
+                 (SELECT extract(epoch FROM min(created_at) - $6::timestamptz) FROM messages
+                   WHERE sender_agent_id = $1 AND thread_id = $2 AND created_at >= $7),
+                 $8, $9, $10, $11, $12""",
+            agent_id, thread_id, provider, model, bool(stats.get("warm")), asked_at or started, started,
+            clock.ready_s, clock.post_s, clock.tools_s, clock.tool_calls, stats["total_s"],
+        )
+    except Exception as exc:
+        print(f"[{_ts()}] [metrics] nao foi possivel registrar: {exc!r}", flush=True)
 
 
 def _event_type(line: str) -> str:
@@ -1297,6 +1770,9 @@ async def _run_headless(
     transport: CLITransport,
     model: str | None = None,
     provider: str = "anthropic",
+    retried: bool = False,
+    live: Callable[[dict], Awaitable[tuple[bytes, bytes]]] | None = None,
+    asked_at: datetime | None = None,
 ) -> None:
     print(
         f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: iniciando execucao headless "
@@ -1304,15 +1780,22 @@ async def _run_headless(
         flush=True,
     )
 
+    session_key = f"{agent_code}:{thread_id}"
+    if session_key in _stopped:
+        return
     start_ts = await pool.fetchval("SELECT now()")
     loop = asyncio.get_running_loop()
 
     try:
-        stdout, stderr = await asyncio.to_thread(
-            _run_streaming,
-            transport.command, str(project_dir), agent_code, thread_id, broadcast, loop, timeout,
-            transport.env_extras or None, transport.stream_json,
-        )
+        stats: dict[str, Any] = {}
+        if live is not None:
+            stdout, stderr = await live(stats)
+        else:
+            stdout, stderr = await asyncio.to_thread(
+                _run_streaming,
+                transport.command, str(project_dir), agent_code, thread_id, broadcast, loop, timeout,
+                transport.env_extras or None, transport.stream_json, stats,
+            )
     except subprocess.TimeoutExpired:
         await _post_funny_prebuilt(pool, broadcast, agent_code, thread_id, _funny_timeout())
         return
@@ -1322,6 +1805,14 @@ async def _run_headless(
             f"Erro ao iniciar minha execução automática: {exc!r}",
         )
         return
+
+    if session_key in _stopped:
+        print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: interrompido", flush=True)
+        return
+
+    if "clock" in stats:
+        stats["total_s"] = stats["clock"].elapsed()
+        await _save_metrics(pool, agent_id, thread_id, provider, model, start_ts, asked_at, stats)
 
     summary = _extract_summary(stdout, stderr, stream_json=transport.stream_json)
     tech_log = _extract_technical_log(stdout) if transport.stream_json else None
@@ -1392,6 +1883,23 @@ async def _run_headless(
         )
         return
 
+    # Sem as ferramentas do chat ele nao leu a conversa: o texto final nao serve para publicar.
+    if ProviderRegistry.get(provider).uses_claude_code and started_without_hub(stdout):
+        print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: iniciou sem as ferramentas do hub"
+              f"{' de novo' if retried else ' - tentando outra vez'}", flush=True)
+        if not retried:
+            await _run_headless(
+                pool, agent_id, agent_code, thread_id, project_dir, broadcast, prompt=prompt,
+                timeout=timeout, transport=transport, model=model, provider=provider, retried=True,
+                live=live, asked_at=asked_at)
+            return
+        await _post_funny_prebuilt(
+            pool, broadcast, agent_code, thread_id,
+            "Não consegui abrir a conversa agora. Pode mandar de novo?",
+            technical_detail="O Claude CLI iniciou duas vezes sem as ferramentas do agent-hub (MCP).",
+        )
+        return
+
     # Busca as mensagens que o agente postou durante esta execucao (via post_message MCP).
     agent_messages = await pool.fetch(
         "SELECT id FROM messages WHERE sender_agent_id = $1 AND created_at > $2 AND thread_id = $3",
@@ -1399,10 +1907,18 @@ async def _run_headless(
     )
 
     # Chamou post_message (ex: so [PASSO], descartado pelo MCP): nao publica o texto final.
-    if not agent_messages and transport.stream_json and _called_post_message(stdout):
-        print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: passou a vez via post_message", flush=True)
-    elif not agent_messages and is_pass(summary):
-        print(f"[{_ts()}] [dispatch] {agent_code} thread={thread_id}: passou a vez (nada a acrescentar)", flush=True)
+    posted_texts = _post_message_calls(stdout) if transport.stream_json else []
+    if not agent_messages and (posted_texts or is_pass(summary)):
+        _register_pass(agent_code, thread_id, summary, *posted_texts)
+    elif not agent_messages and _quiet.get():
+        print(f"[{_ts()}] [idle] {agent_code} thread={thread_id}: nada publicado", flush=True)
+    elif not agent_messages and transport.stream_json and not finished_well(stdout):
+        # Interrompido ou com erro: a saida crua ("^C", eventos) nao e resposta dele.
+        await _post_funny_prebuilt(
+            pool, broadcast, agent_code, thread_id,
+            "Não consegui terminar de responder agora. Pode mandar de novo?",
+            technical_detail=(summary + "\n\n" + stderr_text).strip()[:3000],
+        )
     elif not agent_messages:
         # Agente nao chamou post_message: posta o summary como fallback visivel.
         await repo.post_message(
@@ -1530,27 +2046,8 @@ def _extract_technical_log(stdout: bytes) -> str:
 
 def _extract_summary(stdout: bytes, stderr: bytes, *, stream_json: bool = True) -> str:
     """Extrai o resultado final da execucao.
-    Para providers stream-json (anthropic/deepseek): procura evento type=result.
-    Para outros (google/openai): usa stdout cru."""
-    text = stdout.decode("utf-8", errors="replace")
-    # Codex CLI (`codex exec --json`) emite JSONL com `item.completed` para a
-    # mensagem final do agente. Mesmo quando o adapter não usa o parser de
-    # stream-json legado, extraímos a resposta limpa daqui para não vazar os
-    # eventos crus no hub.
-    for line in reversed(text.splitlines()):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") == "item.completed":
-            item = event.get("item") or {}
-            if item.get("type") == "agent_message":
-                msg = (item.get("text") or "").strip()
-                if msg:
-                    return msg[:2000]
+    Com stream_json, procura o evento type=result (ver cli_events); sem, usa a saida crua."""
+    text = cli_events.translate(stdout.decode("utf-8", errors="replace"))
     if not stream_json:
         err = stderr.decode("utf-8", errors="replace")
         clean = _strip_codex_banner(text) or _strip_codex_banner(err)

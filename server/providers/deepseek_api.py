@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 
 from server.providers.base import (
+    NO_MODEL,
     DiagnosticResult,
     ModelInfo,
     RESTAdapter,
@@ -17,18 +18,7 @@ from server.providers.base import (
 
 _PROVIDER  = "deepseek"
 _TRANSPORT = "api"
-_DEFAULT_MODEL = "deepseek-chat"
 _BASE_URL = "https://api.deepseek.com"
-
-_DEEPSEEK_LABELS: dict[str, str] = {
-    "deepseek-chat":     "DeepSeek Chat (V3) — uso geral",
-    "deepseek-reasoner": "DeepSeek Reasoner (R1) — raciocínio avançado",
-}
-
-_DEEPSEEK_FALLBACK = [
-    ModelInfo("deepseek-chat",     _DEEPSEEK_LABELS["deepseek-chat"]),
-    ModelInfo("deepseek-reasoner", _DEEPSEEK_LABELS["deepseek-reasoner"]),
-]
 
 _api_model_cache: tuple[float, list[ModelInfo]] | None = None
 _MODEL_CACHE_TTL = 300
@@ -47,7 +37,7 @@ def _fetch_deepseek_models_api(api_key: str) -> list[ModelInfo]:
         with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read())
         models = [
-            ModelInfo(m["id"], _DEEPSEEK_LABELS.get(m["id"], m["id"]))
+            ModelInfo(m["id"], m["id"])
             for m in data.get("data", [])
             if m.get("id")
         ]
@@ -56,7 +46,7 @@ def _fetch_deepseek_models_api(api_key: str) -> list[ModelInfo]:
             return models
     except Exception:
         pass
-    return _DEEPSEEK_FALLBACK
+    return []
 
 
 class DeepSeekApiAdapter(RESTAdapter):
@@ -69,18 +59,14 @@ class DeepSeekApiAdapter(RESTAdapter):
     def key_env(cls) -> str:
         return "DEEPSEEK_API_KEY"
 
-    def execute(self, prompt: str, model: str | None) -> str:
+    def execute(self, prompt: str, model: str | None, timeout: int = 120, max_tokens: int = 8192) -> str:
         api_key = os.environ.get("DEEPSEEK_API_KEY", "")
         if not api_key:
             raise ValueError("DEEPSEEK_API_KEY não configurada")
 
-        model_id = model or _DEFAULT_MODEL
-        payload = json.dumps({
-            "model": model_id,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 8192,
-            "stream": False,
-        }).encode()
+        model_id = self.first_model(model)
+        if not model_id:
+            raise ValueError(NO_MODEL)
 
         def _do(mid: str) -> str:
             req = urllib.request.Request(
@@ -88,7 +74,7 @@ class DeepSeekApiAdapter(RESTAdapter):
                 data=json.dumps({
                     "model": mid,
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 8192,
+                    "max_tokens": max_tokens,
                     "stream": False,
                 }).encode(),
                 headers={
@@ -97,19 +83,13 @@ class DeepSeekApiAdapter(RESTAdapter):
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = json.loads(r.read())
             return data["choices"][0]["message"]["content"].strip()
 
-        try:
-            return _do(model_id)
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and model_id != _DEFAULT_MODEL:
-                print(f"[deepseek-api] modelo '{model_id}' não encontrado, usando fallback '{_DEFAULT_MODEL}'", flush=True)
-                return _do(_DEFAULT_MODEL)
-            raise
+        return _do(model_id)
 
-    def test_connection(self) -> DiagnosticResult:
+    def test_connection(self, cli_path: str | None = None) -> DiagnosticResult:
         api_key = os.environ.get("DEEPSEEK_API_KEY", "")
         if not api_key:
             return DiagnosticResult(
@@ -137,7 +117,7 @@ class DeepSeekApiAdapter(RESTAdapter):
                 latency_ms=latency_ms,
                 auth_method="api_key",
                 api_version="v1",
-                model_used=discovered[0].id if discovered else _DEFAULT_MODEL,
+                model_used=discovered[0].id if discovered else None,
                 models_available=[m.id for m in discovered],
             )
         except urllib.error.HTTPError as exc:
@@ -183,4 +163,4 @@ class DeepSeekApiAdapter(RESTAdapter):
         api_key = os.environ.get("DEEPSEEK_API_KEY", "")
         if api_key:
             return _fetch_deepseek_models_api(api_key)
-        return _DEEPSEEK_FALLBACK
+        return []

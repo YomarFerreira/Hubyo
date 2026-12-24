@@ -50,7 +50,9 @@ async function loadHubProjects() {
   }
   const sel = el("project-select");
   sel.innerHTML = state.hubProjects.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
-  if (state.projectId != null) sel.value = String(state.projectId);
+  el("config-project-select").innerHTML = sel.innerHTML;
+  syncProjectSelects();
+  el("config-project-select").closest(".project-picker").style.display = state.hubProjects.length ? "" : "none";
   sel.closest(".project-picker").style.display = state.hubProjects.length ? "" : "none";
   const ps = el("p-project");
   if (ps) {
@@ -58,12 +60,26 @@ async function loadHubProjects() {
     ps.innerHTML = state.hubProjects.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
     if (keep) ps.value = keep;
   }
-  renderHubProjectsTable();
+}
+
+function syncProjectSelects() {
+  if (state.projectId == null) return;
+  el("project-select").value = String(state.projectId);
+  el("config-project-select").value = String(state.projectId);
 }
 
 async function switchProject(id) {
   state.projectId = id;
   try { localStorage.setItem(_PROJECT_KEY, String(id)); } catch {}
+  syncProjectSelects();
+  // O que estava aberto em Configuracoes era do projeto anterior.
+  resetHubProjectForm();
+  resetProjectForm();
+  resetAgentForm();
+  resetAccessForm();
+  closeAgentTest();
+  renderConfigTables();
+  refreshProjectSelect();
   el("search-results").innerHTML = "";
   el("search-input").value = "";
   state.activeThreadId = null;
@@ -509,12 +525,9 @@ function renderTimeline(messages) {
   if (lastHuman) _promoteLastHumanMsg(lastHuman.d, lastHuman.m);
   // Recria os divs de "digitando" para agentes que estao nesta thread especificamente.
   // Coleta primeiro, aplica depois — evita modificar o Map durante o forEach.
-  const toRecreate = [];
-  state.typing.forEach((_, key) => {
-    const colonIdx = key.indexOf(":");
-    const tid = parseInt(key.slice(colonIdx + 1));
-    if (tid === state.activeThreadId) toRecreate.push(key);
-  });
+  // activeSessions tambem: abrir um chat novo zera state.typing, mas o agente segue trabalhando.
+  const toRecreate = [...new Set([...state.typing.keys(), ...state.activeSessions.keys()])]
+    .filter((key) => parseInt(key.slice(key.indexOf(":") + 1)) === state.activeThreadId);
   toRecreate.forEach((key) => {
     state.typing.delete(key);
     const colonIdx = key.indexOf(":");
@@ -566,7 +579,7 @@ let _activeWordInterval = null;
 function _startWordRotation() {
   if (_activeWordInterval) return;
   _activeWordInterval = setInterval(() => {
-    document.querySelectorAll(".active-agent-thread").forEach((node) => {
+    document.querySelectorAll(".active-agent-thread:not([data-status-key])").forEach((node) => {
       node.textContent = _randomGerund();
     });
   }, 8000);
@@ -576,35 +589,32 @@ function _stopWordRotation() {
   if (_activeWordInterval) { clearInterval(_activeWordInterval); _activeWordInterval = null; }
 }
 
+// Quem trabalha em outra conversa; na que esta aberta, o balao do agente ja mostra tudo.
 function _renderActiveAgents() {
   window.HubGraph?.redraw();
   const section = el("active-agents-section");
   const list = el("active-agents-list");
   list.innerHTML = "";
-  const seen = new Map(); // agentCode -> threadId
-  state.activeSessions.forEach((_, key) => {
-    const colonIdx = key.indexOf(":");
-    const code = key.slice(0, colonIdx);
-    const tid = parseInt(key.slice(colonIdx + 1));
-    if (!seen.has(code)) seen.set(code, tid);
-  });
-  if (seen.size === 0) { section.style.display = "none"; _stopWordRotation(); return; }
-  section.style.display = "";
-  seen.forEach((threadId, code) => {
-    const color = agentColor(code);
-    const thread = state.threadsById.get(threadId);
-    const threadLabel = thread ? thread.title : `conversa #${threadId}`;
+  const elsewhere = [...state.activeSessions.keys()].map((key) => {
+    const at = key.lastIndexOf(":");
+    return { key, code: key.slice(0, at), threadId: parseInt(key.slice(at + 1)) };
+  }).filter((s) => s.threadId !== state.activeThreadId);
+  section.style.display = elsewhere.length ? "" : "none";
+  if (!elsewhere.length) { _stopWordRotation(); return; }
+  elsewhere.forEach(({ key, code, threadId }) => {
+    const title = state.threadsById.get(threadId)?.title || `conversa #${threadId}`;
     const item = document.createElement("div");
     item.className = "active-agent-item";
-    item.title = `Ir para: ${threadLabel}`;
+    item.title = `Ir para: ${title}`;
     item.innerHTML = `
-      <span class="active-agent-dot" style="background:${esc(color)}"></span>
+      <span class="active-agent-dot" style="background:${esc(agentColor(code))}"></span>
       <span class="active-agent-info">
         <span class="active-agent-name">${esc(agentDisplayName(code))}</span>
-        <span class="active-agent-thread">${esc(_randomGerund())}</span>
+        <span class="active-agent-where">em ${esc(title)}</span>
+        <span class="active-agent-thread" ${_status.has(key) ? `data-status-key="${esc(key)}"` : ""}>${esc(_statusText(key) || _randomGerund())}</span>
       </span>
     `;
-    item.onclick = () => selectThread(threadId, threadLabel);
+    item.onclick = () => selectThread(threadId, title);
     list.appendChild(item);
   });
   _startWordRotation();
@@ -648,6 +658,43 @@ el("timeline").addEventListener("click", (e) => {
   if (open) document.querySelectorAll(".agent-activity-log").forEach((log) => { log.scrollTop = log.scrollHeight; });
 });
 
+// Quem ja esta escrevendo a resposta (pontinhos). Os demais ativos estao lendo (olhinho).
+const _writing = new Map();   // "agentCode:threadId" -> quando comecou
+const MIN_WRITING_MS = 1500;  // frase curta fica pronta em meio segundo: sem isto os pontinhos so piscam
+
+function appendAfterWriting(msg) {
+  const since = _writing.get(typingKey(msg.sender_agent_code, msg.thread_id));
+  const wait = since ? since + MIN_WRITING_MS - Date.now() : 0;
+  if (wait <= 0) return appendMessage(msg);
+  setTimeout(() => {
+    // A conversa pode ter sido recarregada nesse meio tempo, ja com a mensagem.
+    if (!document.querySelector(`[data-msg-id="${msg.id}"]`)) appendMessage(msg);
+  }, wait);
+}
+
+// O que cada agente esta fazendo e desde quando: "lendo LoginController.cs · 12 s".
+const _status = new Map();   // "agentCode:threadId" -> { text, since }
+
+function _statusText(key) {
+  const s = _status.get(key);
+  if (!s) return "";
+  const secs = Math.floor((Date.now() - s.since) / 1000);
+  return secs < 2 ? s.text : `${s.text} · ${secs < 60 ? `${secs} s` : `${Math.floor(secs / 60)} min ${secs % 60} s`}`;
+}
+
+function _paintStatus() {
+  document.querySelectorAll("[data-status-key]").forEach((n) => { n.textContent = _statusText(n.dataset.statusKey) || n.dataset.idle || ""; });
+}
+setInterval(() => { if (_status.size) _paintStatus(); }, 1000);
+
+// Nuvem de pensamento: as bolinhas surgem uma a uma ate a nuvem.
+const _THOUGHT_SVG = `<svg class="thought-cloud" viewBox="0 0 24 24" width="19" height="19" role="img" aria-label="pensando">
+  <path d="M6.2 15.2a3.7 3.7 0 0 1-1.1-7.2 4 4 0 0 1 4-3.9 4.6 4.6 0 0 1 8.2 1.1 3 3 0 0 1 2.3 3.3 3.5 3.5 0 0 1-2 6.4 3.6 3.6 0 0 1-5.4.9 4 4 0 0 1-6-.6z" />
+  <circle cx="18.6" cy="18.6" r="1.8" /><circle cx="21.9" cy="21.9" r=".9" /></svg>`;
+
+const _EYE_SVG = `<svg class="reading-eye" viewBox="0 0 24 24" width="15" height="15" role="img" aria-label="visualizando">
+  <path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></svg>`;
+
 function showSession(agentCode, threadId) {
   const key = typingKey(agentCode, threadId);
   // Só pula se já há um div vivo no DOM — null significa "agente rastreado mas sem div".
@@ -663,12 +710,16 @@ function showSession(agentCode, threadId) {
 
   const div = document.createElement("div");
   div.className = "msg from-agent session-activity-msg";
+  div.classList.toggle("reading", !_writing.has(key));
+  div.classList.toggle("thinking", _status.get(key)?.text === "pensando");
   div.style.borderColor = color;
   div.dataset.threadId = String(threadId);
   div.innerHTML = `
     <div class="msg-head">
       <span class="sender" style="color:${esc(color)}">${esc(agentDisplayName(agentCode))}</span>
+      <span class="reading-badge">${_EYE_SVG}${_THOUGHT_SVG}</span>
       <span class="session-working-badge"><span class="session-dots"><span></span><span></span><span></span></span></span>
+      <span class="agent-status" data-status-key="${esc(key)}">${esc(_statusText(key))}</span>
     </div>
     <button type="button" class="activity-toggle" title="Mostrar/ocultar o que o agente está fazendo">
       <svg viewBox="0 0 24 12" width="11" height="6" aria-hidden="true"><polyline points="2,2 12,10 22,2" /></svg>
@@ -719,6 +770,25 @@ setInterval(() => {
   if (stale.length > 0) _renderActiveAgents();
 }, 60_000);
 
+// -------------------------------------------------- aviso de versao nova --
+
+let _pageVersion = null;
+
+// Nao recarrega sozinho: apagaria o que estiver sendo digitado.
+async function checkPageVersion() {
+  try {
+    const r = await fetch("/api/page-version");
+    if (!r.ok) return;
+    const { version } = await r.json();
+    _pageVersion ??= version;
+    el("update-banner").classList.toggle("hidden", version === _pageVersion);
+  } catch (_) { /* servidor reiniciando: confere na proxima vez */ }
+}
+
+el("btn-update-page").onclick = () => location.reload();
+setInterval(checkPageVersion, 60_000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkPageVersion(); });
+
 let _wsDelay = 1000;
 
 function connectWs() {
@@ -727,6 +797,7 @@ function connectWs() {
 
   ws.onopen = () => {
     _wsDelay = 1000;
+    checkPageVersion();
     el("conn-status").textContent = "conectado";
     el("conn-status").className = "status online";
     // Ao reconectar o servidor reenvia as sessoes ativas em "active_sessions".
@@ -772,11 +843,29 @@ function connectWs() {
         appendMessage(payload.data);
         loadThreads();
       } else {
-        appendMessage(payload.data);
+        appendAfterWriting(payload.data);
         loadThreads();
       }
     } else if (payload.event === "typing_start") {
       showTyping(payload.agent_code, payload.thread_id);
+    } else if (payload.event === "agent_writing") {
+      const key = typingKey(payload.agent_code, payload.thread_id);
+      if (payload.writing) {
+        _writing.set(key, Date.now());
+        state.typing.get(key)?.classList.remove("reading");
+      } else {
+        _writing.delete(key);   // os pontinhos saem junto com a chegada da mensagem
+        if (payload.reading) state.typing.get(key)?.classList.add("reading");   // foi fazer outra coisa
+      }
+    } else if (payload.event === "agent_status") {
+      const key = typingKey(payload.agent_code, payload.thread_id);
+      const isNew = !_status.has(key);
+      if (_status.get(key)?.text !== payload.text) _status.set(key, { text: payload.text, since: Date.now() });
+      if (isNew && state.activeSessions.has(key)) _renderActiveAgents();
+      // Pontinhos so para quem escreve; quem voltou a pensar ou a trabalhar fica com o olhinho.
+      if (!_writing.has(key)) state.typing.get(key)?.classList.add("reading");
+      state.typing.get(key)?.classList.toggle("thinking", payload.text === "pensando");
+      _paintStatus();
     } else if (payload.event === "agent_activity") {
       const key = typingKey(payload.agent_code, payload.thread_id);
       const typingDiv = state.typing.get(key);
@@ -888,6 +977,8 @@ function connectWs() {
     } else if (payload.event === "session_stop") {
       const key = typingKey(payload.agent_code, payload.thread_id);
       _sessionStartTs.delete(key);
+      _writing.delete(key);
+      _status.delete(key);
       state.activeSessions.delete(key);
       _renderActiveAgents();
       hideTyping(payload.agent_code, payload.thread_id);
@@ -916,6 +1007,7 @@ async function loadThreads() {
   threads.forEach((t) => state.knownThreadIds.add(t.id));
   state.threadOrder = [];
   state.threadsById = new Map(threads.map((t) => [t.id, t]));
+  _renderActiveAgents();   // a conversa aberta ou os titulos podem ter mudado
 
   const list = el("thread-list");
   list.innerHTML = "";
@@ -1477,10 +1569,9 @@ function refreshProfileSelect() {
 function refreshProjectSelect() {
   // Projeto -> camadas do projeto.
   const hub = el("acc-hub-project");
-  const keep = hub.value;
   hub.innerHTML = state.hubProjects.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
-  if (keep && state.hubProjects.some((p) => String(p.id) === keep)) hub.value = keep;
-  else if (state.projectId != null) hub.value = String(state.projectId);
+  hub.disabled = true;   // segue o projeto do topo
+  if (state.projectId != null) hub.value = String(state.projectId);
   refreshLayerSelect();
 }
 
@@ -1514,7 +1605,7 @@ function filterProviderDropdown(providers) {
 // ------------------------------------------------------------------ diagnostic
 
 function _authMethodLabel(m) {
-  return { oauth: "OAuth (Claude Code)", oauth_token: "OAuth Token (expira em ~1h)", api_key: "API Key", none: "Nenhuma" }[m] || m;
+  return { oauth: "OAuth (Claude Code)", api_key: "API Key", none: "Nenhuma" }[m] || m;
 }
 
 function _renderDiagnostic(r) {
@@ -1532,12 +1623,12 @@ function _renderDiagnostic(r) {
   if (!r.ok && r.error_code && r.error_code !== "UNKNOWN") rows.push(["Código de erro", `<code>${r.error_code}</code>`]);
 
   const tableHtml = rows.length
-    ? `<table class="diag-table">${rows.map(([k, v]) =>
-        `<tr><td class="diag-key">${k}</td><td class="diag-val">${v}</td></tr>`).join("")}</table>`
+    ? `<dl class="diag-grid">${rows.map(([k, v]) =>
+        `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`
     : "";
 
   const modelsHtml = r.models_available?.length
-    ? `<div class="diag-models">Modelos disponíveis: ${r.models_available.join(", ")}</div>`
+    ? `<div class="diag-models">Alguns modelos da lista: ${r.models_available.map(esc).join(", ")}</div>`
     : "";
 
   const suggestionHtml = r.suggestion
@@ -1549,7 +1640,9 @@ function _renderDiagnostic(r) {
     : "";
 
   return `<div class="diag-panel ${cls}">
-    <div class="diag-message">${icon} ${r.message}</div>
+    <button type="button" class="diag-close" title="Fechar resultado" aria-label="Fechar resultado do teste">✕</button>
+    <div class="diag-message">${icon} ${esc(r.message)}</div>
+    ${_checksHtml(r.checks)}
     ${tableHtml}${modelsHtml}${suggestionHtml}${techHtml}
   </div>`;
 }
@@ -1566,7 +1659,7 @@ function _providerCard(p) {
   const statusCls = statusText.includes("✓") ? "ok" : statusText.includes("⚠") ? "err" : "";
   const checkHtml = `<input type="checkbox" class="prov-checkbox" ${p.enabled ? "checked" : ""} />`;
 
-  const installCmdsHtml = p.help_install ? `
+  const installCmdsHtml = p.uses_cli && p.help_install ? `
     <div class="prov-help-section">
       <strong>Instalação do CLI</strong>
       <p>Se preferir, clique em <em>⬇ Instalar</em> para instalar automaticamente. Ou execute manualmente no terminal:</p>
@@ -1577,7 +1670,7 @@ function _providerCard(p) {
       </div>
     </div>` : "";
 
-  const terminalHtml = (p.help_terminal && p.help_terminal.length) ? `
+  const terminalHtml = (p.uses_cli && p.help_terminal && p.help_terminal.length) ? `
     <div class="prov-help-section">
       <strong>Configuração do terminal</strong>
       <p style="margin-bottom:6px;font-size:12px;color:var(--muted)">Execute estes passos uma vez para autenticar o CLI no seu computador:</p>
@@ -1590,7 +1683,7 @@ function _providerCard(p) {
     <div class="prov-help hidden">
       ${terminalHtml}
       <div class="prov-help-section"><strong>API Key</strong><p>${p.help_key}</p></div>
-      <div class="prov-help-section"><strong>CLI Path</strong><p>${p.help_cli}</p></div>
+      ${p.uses_cli ? `<div class="prov-help-section"><strong>CLI Path</strong><p>${p.help_cli}</p></div>` : ""}
       ${installCmdsHtml}
     </div>` : "";
 
@@ -1601,15 +1694,26 @@ function _providerCard(p) {
         <label>API Key</label>
         <input class="prov-key-input" type="password" placeholder="${p.key_env}" value="${p.has_key ? "••••••••" : ""}" autocomplete="off" />
       </div>` : "";
-    const cliRow = `
+    // Aberto so quando ha um caminho em uso, para ele nao ficar esquecido.
+    const cliRow = p.uses_cli ? `
+      <details class="prov-advanced" ${p.cli_path ? "open" : ""}>
+        <summary>Opções avançadas</summary>
+        <div class="provider-row">
+          <label>CLI Path</label>
+          <input class="prov-cli-input" type="text" placeholder="em branco: usa o ${esc(p.cli_name)} instalado no sistema" value="${esc(p.cli_path || "")}" />
+        </div>
+      </details>` : "";
+    const modelRow = `
       <div class="provider-row">
-        <label>CLI Path</label>
-        <input class="prov-cli-input" type="text" placeholder="caminho do executável (opcional)" />
-      </div>`;
-    const cliStatus = p.needs_install
-      ? `<button type="button" class="btn-icon btn-small btn-install-prov">⬇ Instalar ${p.cli_name} CLI</button>`
-      : `<span style="font-size:11px;color:${p.cli_installed ? "#6fcf97" : "var(--muted)"}">${p.cli_installed ? "✓ CLI instalado" : "CLI não encontrado no PATH"}</span>`;
-    bodyHtml = `${keyRow}${cliRow}
+        <label title="Usado quando o agente ou o distribuidor não tem modelo escolhido">Modelo padrão</label>
+        <select class="prov-model"><option value="${esc(p.default_model)}">carregando...</option></select>
+        <button type="button" class="btn-small btn-check-models" title="Pergunta algo curto a cada modelo para ver quais respondem agora. Gasta alguns tokens.">Verificar modelos</button>
+      </div>
+      <p class="prov-model-note"><span class="prov-model-info" role="status"></span> <span class="prov-model-problem"></span></p>`;
+    const cliStatus = !p.uses_cli ? "" : p.cli_installed
+      ? `<span class="prov-cli-ok">✓ ${esc(p.cli_name)} instalado</span>`
+      : `<button type="button" class="btn-icon btn-small btn-install-prov">⬇ Instalar ${esc(p.cli_name)}</button>`;
+    bodyHtml = `${keyRow}${modelRow}${cliRow}
       <div class="provider-actions">
         <button type="button" class="btn-primary btn-small btn-save-prov">Salvar</button>
         <button type="button" class="btn-icon btn-small btn-test-prov">Testar conexão</button>
@@ -1633,9 +1737,73 @@ function _providerCard(p) {
   </div>`;
 }
 
+function _cardModel(card) {
+  return card.querySelector(".prov-model")?.value ?? null;
+}
+
+async function _fillCardModels(card, p, keep) {
+  const sel = card.querySelector(".prov-model");
+  if (!sel) return;
+  const { models } = await _fetchModels(p.provider);
+  const current = keep ?? p.default_model;
+  sel.innerHTML = _modelOptions(models, current, p.unset_model_label);
+  sel.value = current;
+  const paint = () => {
+    const chosen = models.find((m) => m.id === sel.value);
+    sel.classList.toggle("m-ok", chosen?.status === "ok");
+    card.querySelector(".prov-model-problem").textContent = chosen?.problem ? `Modelo escolhido: ${chosen.problem}.` : "";
+  };
+  sel.onchange = paint;
+  paint();
+}
+
+// Pergunta ao servidor quais modelos respondem agora e atualiza a lista conforme terminam.
+async function _checkModels(card, p, { start = true, auto = false } = {}) {
+  const btn = card.querySelector(".btn-check-models");
+  const info = card.querySelector(".prov-model-info");
+  if (!btn || btn.disabled) return;
+  const url = `/api/providers/${p.provider}/check-models`;
+  const ask = async (opts) => {
+    const r = await fetch(opts ? `${url}?auto=${auto}` : url, opts);
+    if (!r.ok) throw new Error();
+    return r.json();
+  };
+  try {
+    let s = await ask(start ? { method: "POST" } : undefined);
+    if (s.running) info.textContent = "";
+    while (s.running && card.isConnected) {
+      _setBusy(btn, `Verificando ${Object.keys(s.results).length} de ${s.total}...`);
+      await new Promise((r) => setTimeout(r, 1000));
+      s = await ask();
+    }
+    if (!card.isConnected) return;   // a lista foi redesenhada; o novo cartao acompanha
+    if (s.at) {
+      const ok = Object.values(s.results).filter((m) => m.status === "ok").length;
+      info.textContent = `${ok} de ${s.total} ${ok === 1 ? "disponível" : "disponíveis"} (verificado às ${s.at})`;
+      await _fillCardModels(card, p, card.querySelector(".prov-model").value);
+    } else if (start && !auto) info.textContent = "Não foi possível buscar a lista de modelos.";
+  } catch (_) {
+    if (start) info.textContent = "Não foi possível verificar os modelos.";
+  }
+  _setBusy(btn, "");
+}
+
+// Do resultado do teste (aba Sistema) para o cartao onde se corrige.
+function openProviderCard(provider) {
+  document.querySelector('.tab-btn[data-tab="tab-providers"]').click();
+  const card = el(`prov-card-${provider}`);
+  card?.querySelector(".provider-card-body")?.classList.remove("hidden");
+  card?.scrollIntoView({ block: "center" });
+  card?.classList.add("prov-highlight");
+  setTimeout(() => card?.classList.remove("prov-highlight"), 2000);
+}
+
 function _bindProviderCard(p, providers) {
   const card = el(`prov-card-${p.provider}`);
   if (!card) return;
+  _fillCardModels(card, p);
+  _checkModels(card, p, { start: false });   // retoma uma verificacao em andamento
+  card.querySelector(".btn-check-models")?.addEventListener("click", () => _checkModels(card, p));
   const checkbox = card.querySelector(".prov-checkbox");
   const body = card.querySelector(".provider-card-body");
 
@@ -1670,33 +1838,50 @@ function _bindProviderCard(p, providers) {
   const testBtn = card.querySelector(".btn-test-prov");
   if (testBtn) {
     testBtn.addEventListener("click", async () => {
-      testBtn.disabled = true; testBtn.textContent = "Salvando...";
+      _setBusy(testBtn, "Salvando...");
+      try {
       // Salva automaticamente a chave antes de testar, para garantir que o servidor
       // tenha o valor atualizado em os.environ (o teste lê de lá, não do body).
       const keyInput  = card.querySelector(".prov-key-input");
       const cliInput  = card.querySelector(".prov-cli-input");
       const keyVal    = keyInput ? keyInput.value : "";
       const isMasked  = /^[•]+$/.test(keyVal);
-      if (keyVal && !isMasked) {
-        await fetch(`/api/providers/${p.provider}`, {
+      const model     = _cardModel(card);
+      if ((keyVal && !isMasked) || (model ?? "") !== (p.default_model ?? "")
+          || (cliInput && cliInput.value !== (p.cli_path || ""))) {
+        const saved = await fetch(`/api/providers/${p.provider}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             enabled:  checkbox ? checkbox.checked : true,
-            api_key:  keyVal,
-            cli_path: cliInput ? cliInput.value : "",
+            api_key:  isMasked ? "" : keyVal,
+            cli_path: cliInput ? cliInput.value : (p.cli_path || ""),
+            default_model: model,
           }),
         });
+        if (saved.ok) { p.default_model = model; if (cliInput) p.cli_path = cliInput.value; }
       }
-      testBtn.textContent = "Testando...";
+      _setBusy(testBtn, "Testando...");
       const r = await fetch(`/api/providers/${p.provider}/test`, { method: "POST" }).then((x) => x.json());
       // Update header badge
       const st = card.querySelector(".prov-status");
       if (st) { st.textContent = r.ok ? "✓" : "✗"; st.className = "prov-status " + (r.ok ? "ok" : "err"); }
       // Render full diagnostic panel
       const diagArea = card.querySelector(".prov-diag-area");
-      if (diagArea) diagArea.innerHTML = _renderDiagnostic(r);
-      testBtn.disabled = false; testBtn.textContent = "Testar conexão";
+      if (diagArea) {
+        diagArea.innerHTML = _renderDiagnostic(r);
+        diagArea.querySelector(".diag-close").addEventListener("click", () => {
+          diagArea.innerHTML = "";
+          testBtn.focus({ preventScroll: true });
+        });
+      }
+      // Com o acesso certo, ja mostra quais modelos respondem.
+      if (r.checks?.[0]?.ok) _checkModels(card, p, { auto: true });
+      } catch (_) {
+        card.querySelector(".prov-diag-area").textContent = "Não foi possível testar. Tente de novo.";
+      } finally {
+        _setBusy(testBtn, "");
+      }
     });
   }
 
@@ -1723,7 +1908,8 @@ function _bindProviderCard(p, providers) {
         body: JSON.stringify({
           enabled:  checkbox ? checkbox.checked : true,
           api_key:  keyInput ? keyInput.value : "",
-          cli_path: cliInput ? cliInput.value : "",
+          cli_path: cliInput ? cliInput.value : (p.cli_path || ""),
+          default_model: _cardModel(card),
         }),
       });
       saveBtn.disabled = false; saveBtn.textContent = "Salvar";
@@ -1781,13 +1967,19 @@ function _renderHealthInfra(infra) {
   `;
 }
 
+// Redesenha so quando algum provedor muda: a atualizacao periodica nao pode apagar os testes.
+let _healthProvidersShown = "";
+
 function _renderHealthProviders(providers) {
   const box = el("sh-providers");
+  const key = JSON.stringify(providers.map((p) => [p.provider, p.label, p.configured]));
+  if (key === _healthProvidersShown) return;
+  _healthProvidersShown = key;
   box.innerHTML = providers.map((p) => `
     <div class="sh-provider-row" id="sh-prow-${esc(p.provider)}">
       ${_shDot(p.configured ? "unk" : "fail", p.configured ? "configurado, não testado" : "não configurado")}
       <span class="sh-label">${esc(p.label)}</span>
-      <span class="sh-pstatus sh-detail">${p.configured ? "configurado" : "não configurado"}</span>
+      <span class="sh-pstatus sh-detail">${p.configured ? "configurado, não testado" : "não configurado"}</span>
       ${p.configured
         ? `<button type="button" class="btn-small sh-test-btn" data-provider="${esc(p.provider)}">Testar</button>`
         : ""}
@@ -1807,19 +1999,48 @@ async function loadSystemHealth() {
   } catch (_) {
     el("sh-infra").innerHTML = '<span style="color:var(--danger);font-size:12px">erro ao carregar</span>';
   }
+  _renderPerformance();
+}
+
+async function _renderPerformance() {
+  const box = el("sh-performance");
+  try {
+    const r = await fetch("/api/performance");
+    if (!r.ok) throw new Error();
+    const data = await r.json();
+    const n = data.open_now;
+    el("sh-open-now").textContent = n ? `${n} ${n === 1 ? "agente aberto" : "agentes abertos"} agora.` : "Nenhum agente aberto agora.";
+    const secs = (v) => v == null ? "–" : `${v.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} s`;
+    box.innerHTML = data.agents.length ? `<table class="cfg-table">
+      <thead><tr><th>Agente</th><th>Já aberto</th><th>Abrindo do zero</th><th>Execução inteira</th><th>Tempo em ferramentas</th><th>Execuções</th></tr></thead>
+      <tbody>${data.agents.map((a) => `<tr><td>${esc(a.display_name)}</td><td>${secs(a.warm_reply_s)}</td><td>${secs(a.cold_reply_s)}</td>
+        <td>${secs(a.total_s)}</td><td>${Math.round((a.tools_share || 0) * 100)}%</td><td>${a.runs}</td></tr>`).join("")}</tbody></table>`
+      : '<p class="at-muted">Ainda não há execuções registradas.</p>';
+  } catch (_) {
+    box.innerHTML = '<p class="at-muted">Não foi possível carregar o desempenho.</p>';
+  }
 }
 
 async function _runProviderDiag(provider) {
   const row = el(`sh-prow-${provider}`);
   if (!row) return;
   const btn = row.querySelector(".sh-test-btn");
-  if (btn) { btn.disabled = true; btn.textContent = "testando..."; }
+  if (btn) _setBusy(btn, "Testando...");
   try {
     const diag = await fetch(`/api/providers/${provider}/test`, { method: "POST" }).then((r) => r.json());
     _applyProviderDiagResult(row, provider, diag);
   } catch (_) {
-    if (btn) { btn.disabled = false; btn.textContent = "Testar"; }
+    row.querySelector(".sh-pstatus").textContent = "não foi possível testar";
+    if (btn) _setBusy(btn, "");
   }
+}
+
+function _checksHtml(checks) {
+  if (!checks) return "";
+  return `<ul class="sh-checks">${checks.map((c) => {
+    const [cls, icon] = c.ok ? ["ok", "✓"] : c.ok === false ? ["fail", "✗"] : ["unk", "–"];
+    return `<li class="sh-check-${cls}"><strong>${icon} ${esc(c.name)}:</strong> ${esc(c.detail)}</li>`;
+  }).join("")}</ul>`;
 }
 
 function _applyProviderDiagResult(row, provider, diag) {
@@ -1828,7 +2049,9 @@ function _applyProviderDiagResult(row, provider, diag) {
   if (diag.latency_ms != null) parts.push(diag.latency_ms + "ms");
   if (diag.cli_version) parts.push("CLI " + diag.cli_version);
   if (diag.auth_method) parts.push(diag.auth_method);
-  const summary = parts.join(" · ") || diag.message;
+  const time = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  const summary = `${diag.ok ? "funcionando" : "não funciona"} · testado às ${time}`;
+  if (parts.length) diag = { ...diag, info: parts.join(" · ") };
 
   const diagJson = JSON.stringify({
     provider:    diag.provider,
@@ -1841,24 +2064,97 @@ function _applyProviderDiagResult(row, provider, diag) {
     auth_method: diag.auth_method ?? null,
     api_version: diag.api_version ?? null,
     message:     diag.message,
+    checks:      diag.checks ?? null,
   }, null, 2);
 
   row.innerHTML = `
     ${dot}
-    <span class="sh-label">${esc(diag.provider)}</span>
+    <span class="sh-label">${esc(_getProviderLabel(provider))}</span>
     <span class="sh-pstatus sh-detail">${esc(summary)}</span>
     <button type="button" class="btn-small sh-test-btn" data-provider="${esc(provider)}">Retestar</button>
+    ${diag.ok ? "" : '<button type="button" class="btn-small sh-fix-btn" title="Abrir em Provedores de IA">Ajustar</button>'}
     <button type="button" class="btn-small sh-copy-btn" title="Copiar JSON diagnóstico">📋 JSON</button>
+    ${_checksHtml(diag.checks)}
+    ${diag.suggestion ? `<p class="sh-suggestion">${esc(diag.suggestion)}</p>` : ""}
     <details class="sh-diag-details">
-      <summary class="sh-diag-summary">${esc(diag.message)}${diag.suggestion ? " — " + esc(diag.suggestion) : ""}</summary>
+      <summary class="sh-diag-summary">Detalhes${diag.info ? `: ${esc(diag.info)}` : ""}</summary>
       <pre class="sh-diag-json">${esc(diagJson)}</pre>
     </details>
   `;
   row.querySelector(".sh-test-btn").onclick = () => _runProviderDiag(provider);
+  const fix = row.querySelector(".sh-fix-btn");
+  if (fix) fix.onclick = () => openProviderCard(provider);
   row.querySelector(".sh-copy-btn").onclick = () => {
     navigator.clipboard.writeText(diagJson).catch(() => {});
   };
 }
+
+// ------------------------------------------------- distribuidor de mensagens --
+
+let _distributor = null;
+
+function _distributorStatus(text, cls = "") {
+  el("ds-status").textContent = text;
+  el("ds-status").className = `at-muted ${cls}`;
+}
+
+async function _fillDistributorModels(provider, current) {
+  const sel = el("ds-model");
+  sel.disabled = true;
+  sel.innerHTML = `<option value="">${provider ? "carregando..." : "—"}</option>`;
+  if (!provider) return;
+  const { models } = await _fetchModels(provider);
+  if (el("ds-provider").value !== provider) return;   // trocou de provedor enquanto carregava
+  sel.innerHTML = _modelOptions(models, current, "Padrão do provedor");
+  sel.value = current || "";
+  sel.disabled = false;
+}
+
+async function loadDistributor() {
+  _distributorStatus("");
+  try {
+    const r = await fetch("/api/distributor");
+    if (!r.ok) throw new Error();
+    _distributor = await r.json();
+    el("ds-provider").innerHTML = '<option value="">Usar o do primeiro agente a ler</option>' + state.providers.map((p) =>
+      `<option value="${esc(p.provider)}">${esc(p.label)}${p.enabled ? "" : " (não configurado)"}</option>`).join("");
+    el("ds-provider").value = _distributor.provider;
+    await _fillDistributorModels(_distributor.provider, _distributor.model);
+  } catch (_) {
+    _distributorStatus("Não foi possível carregar a escolha atual.", "ds-fail");
+  }
+}
+
+el("ds-provider").addEventListener("change", () => {
+  _distributorStatus("");
+  _fillDistributorModels(el("ds-provider").value, "");
+});
+el("ds-model").addEventListener("change", () => _distributorStatus(""));
+
+el("distributor-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!_distributor) return;
+  const fields = ["ds-provider", "ds-model", "ds-save"].map(el);
+  const before = fields.map((f) => f.disabled);
+  const body = JSON.stringify({ provider: el("ds-provider").value, model: el("ds-model").value });
+  fields.forEach((f) => { f.disabled = true; });
+  _setBusy(el("ds-save"), "Testando...");
+  _distributorStatus("Salvando e testando...", "ds-busy");
+  try {
+    const r = await fetch("/api/distributor", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail);
+    if (data.ok && data.seconds == null) _distributorStatus("Salvo. Vale o modelo do primeiro agente a ler.", "ds-ok");
+    else if (data.ok) _distributorStatus(`Salvo. Funcionando: respondeu em ${String(data.seconds).replace(".", ",")} s.`, "ds-ok");
+    else _distributorStatus(`Salvo, mas não funcionou: ${data.problem}. Enquanto isso, vale o modelo do primeiro agente a ler.`, "ds-fail");
+  } catch (err) {
+    _distributorStatus(`Não foi possível salvar${err.message ? `: ${err.message}` : "."}`, "ds-fail");
+  }
+  _setBusy(el("ds-save"), "");
+  fields.forEach((f, i) => { f.disabled = before[i]; });
+});
 
 function _startHealthPoll() {
   loadSystemHealth();
@@ -1883,7 +2179,10 @@ el("btn-config").onclick = () => {
   el("config-modal").classList.remove("hidden");
   loadConfig();
 };
-el("btn-close-config").onclick = () => el("config-modal").classList.add("hidden");
+el("btn-close-config").onclick = () => {
+  el("config-modal").classList.add("hidden");
+  closeAgentTest();
+};
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.onclick = () => {
@@ -1891,7 +2190,8 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     el(btn.dataset.tab).classList.add("active");
-    if (btn.dataset.tab === "tab-sistema") _startHealthPoll();
+    if (btn.dataset.tab !== "tab-agents") closeAgentTest();   // saiu da aba: o teste nao fica para tras
+    if (btn.dataset.tab === "tab-sistema") { _startHealthPoll(); loadDistributor(); }
     else _stopHealthPoll();
   };
 });
@@ -1986,6 +2286,22 @@ async function loadConfig() {
   state.access = access;
   await loadHubProjects();
 
+  renderConfigTables();
+  refreshAgentSelects();
+  refreshProfileSelect();
+  refreshProjectSelect();
+}
+
+// Tabelas de Configuracoes, filtradas pelo projeto escolhido no topo.
+function renderConfigTables() {
+  // Sem projeto definido continua a vista, para nao ficar inacessivel.
+  const inProject = (x) => state.projectId == null || x.hub_project_id == null || x.hub_project_id === state.projectId;
+  const linked = new Set(state.access.map((x) => x.agent_code));
+  const members = new Set(projectAgents().map((a) => a.code));
+  const agents = state.agents.filter((a) => members.has(a.code) || !linked.has(a.code));
+
+  renderHubProjectsTable();
+
   el("agents-table-body").innerHTML = agents
     .map(
       (a) => {
@@ -1998,13 +2314,14 @@ async function loadConfig() {
         const modelLabel = a.model ? esc(a.model) : '<span style="color:var(--muted)">Padrão</span>';
         return `<tr>
         <td><span class="color-swatch" style="background:${esc(a.color || "#6c8bff")}"></span></td>
-        <td>${esc(a.code)}</td><td>${esc(a.display_name)}</td>
+        <td>${esc(a.code)}</td><td>${esc(a.display_name)}${linked.has(a.code) ? "" : ' <span class="tag-unlinked" title="Vincule a uma camada em Agentes x Camadas x Acesso">sem projeto</span>'}</td>
         <td>${providerCell}</td>
         <td>${modelLabel}</td>
         <td>${a.profile_name ? esc(a.profile_name) : '<span style="color:var(--muted)">—</span>'}</td>
         <td>${esc(a.description || "")}</td>
         <td class="row-actions">
           <button type="button" class="btn-small" data-action="edit" data-code="${esc(a.code)}">Editar</button>
+          <button type="button" class="btn-small" data-action="test" data-code="${esc(a.code)}">Testar</button>
           <button type="button" class="btn-small danger" data-action="delete" data-code="${esc(a.code)}">Excluir</button>
         </td>
       </tr>`;
@@ -2012,7 +2329,7 @@ async function loadConfig() {
     )
     .join("");
 
-  el("profiles-table-body").innerHTML = profiles
+  el("profiles-table-body").innerHTML = state.profiles
     .map(
       (p) => `<tr>
         <td>${esc(p.name)}</td>
@@ -2025,7 +2342,7 @@ async function loadConfig() {
     )
     .join("");
 
-  el("projects-table-body").innerHTML = projects
+  el("projects-table-body").innerHTML = state.projects.filter(inProject)
     .map(
       (p) => `<tr>
         <td>${esc(p.hub_project_name || "—")}</td>
@@ -2038,7 +2355,7 @@ async function loadConfig() {
     )
     .join("");
 
-  el("access-table-body").innerHTML = access
+  el("access-table-body").innerHTML = state.access.filter(inProject)
     .map(
       (a) => `<tr>
         <td>${esc(agentDisplayName(a.agent_code))}</td><td>${esc(a.hub_project_name || "—")}</td>
@@ -2051,20 +2368,9 @@ async function loadConfig() {
       </tr>`
     )
     .join("");
-
-  refreshAgentSelects();
-  refreshProfileSelect();
-  refreshProjectSelect();
 }
 
 // ------------------------------------------------------------ agents CRUD --
-
-// Cache de modelos por provider — evita refetches desnecessários.
-const _modelsCache = {};
-
-function _modelCacheKey(provider) {
-  return provider || "anthropic";
-}
 
 function _getProviderLabel(providerCode) {
   const p = state.providers.find((x) => x.provider === providerCode);
@@ -2076,22 +2382,44 @@ function _getProviderCliName(providerCode) {
   return p?.cli_name || null;
 }
 
-function _setModelField(supportsDiscovery, models, currentModel) {
+// Opcoes de modelo de um provedor. O modelo em uso continua na lista mesmo que o provedor nao o informe mais.
+function _modelOptions(models, current, emptyLabel) {
+  const missing = current && !models.some((m) => m.id === current);
+  const list = missing ? [{ id: current, display_name: models.length ? `${current} (fora da lista atual)` : current }, ...models] : models;
+  const none = models.length ? "" : '<option disabled>não foi possível buscar a lista</option>';
+  const option = (m) => {
+    const [cls, mark] = { ok: ["m-ok", "✓ "], busy: ["m-busy", "⏳ "], no: ["m-no", "✗ "] }[m.status] || ["", ""];
+    return `<option value="${esc(m.id)}" class="${cls}" title="${esc(m.problem || "")}">${mark}${esc(m.display_name)}</option>`;
+  };
+  const group = (label, status) => {
+    const items = list.filter((m) => m.status === status);
+    return items.length ? `<optgroup label="${label}">${items.map(option).join("")}</optgroup>` : "";
+  };
+  // Depois de verificar, os que respondem agora vem primeiro.
+  const body = list.some((m) => m.status)
+    ? group("Disponíveis agora", "ok") + group("Não verificados", undefined)
+      + group("Ocupados, tente mais tarde", "busy") + group("Indisponíveis para esta conta", "no")
+    : list.map(option).join("");
+  return `<option value="">${esc(emptyLabel)}</option>${body}${none}`;
+}
+
+// Botao com um trabalho em andamento: amarelo e com o spinner. Sem texto, volta ao normal.
+function _setBusy(btn, text) {
+  if (text) btn.dataset.idle ??= btn.textContent;
+  btn.disabled = !!text;
+  btn.classList.toggle("btn-busy", !!text);
+  btn.textContent = text || btn.dataset.idle || btn.textContent;
+  if (!text) delete btn.dataset.idle;
+}
+
+function _setModelField(models, currentModel) {
   const sel    = el("a-model");
   const manual = el("a-model-manual");
-  if (supportsDiscovery && models.length) {
-    sel.style.display = "";
-    manual.style.display = "none";
-    sel.innerHTML = '<option value="">Padrão</option>' +
-      models.map((m) => `<option value="${m.id}">${m.display_name}</option>`).join("");
-    if (currentModel) sel.value = currentModel;
-    if (!sel.value && currentModel) manual.value = currentModel; // fallback if model not in list
-  } else {
-    sel.style.display = "none";
-    manual.style.display = "";
-    manual.value = currentModel || "";
-    manual.placeholder = supportsDiscovery ? "Padrão" : "modelo (ex: gpt-4o)";
-  }
+  sel.style.display = models.length ? "" : "none";
+  manual.style.display = models.length ? "none" : "";
+  sel.innerHTML = _modelOptions(models, currentModel, "Padrão do provedor");
+  sel.value = currentModel || "";
+  manual.value = currentModel || "";
 }
 
 function _currentModelValue() {
@@ -2101,42 +2429,25 @@ function _currentModelValue() {
   return manual.value.trim() || null;
 }
 
-const _MODELS_CACHE_TTL = 600_000; // 10 minutos
-
-async function _loadModels(provider, currentModel) {
-  const key = _modelCacheKey(provider);
-  // 1. In-memory cache (mais rápido)
-  if (_modelsCache[key]) {
-    _setModelField(_modelsCache[key].supports_discovery, _modelsCache[key].models, currentModel);
-    return;
-  }
-  // 2. localStorage com TTL
+// Sempre pergunta ao servidor, que guarda a lista por alguns minutos.
+async function _fetchModels(provider) {
   try {
-    const lsKey = `hubyo_models_${key}`;
-    const stored = localStorage.getItem(lsKey);
-    if (stored) {
-      const { ts, data } = JSON.parse(stored);
-      if (Date.now() - ts < _MODELS_CACHE_TTL) {
-        _modelsCache[key] = data;
-        _setModelField(data.supports_discovery, data.models, currentModel);
-        return;
-      }
-    }
-  } catch (_) { /* localStorage indisponível ou dado corrompido */ }
-  // 3. HTTP fetch
-  try {
-    const data = await fetch(`/api/models?provider=${provider}`).then((r) => r.json());
-    _modelsCache[key] = data;
-    try {
-      localStorage.setItem(`hubyo_models_${key}`, JSON.stringify({ ts: Date.now(), data }));
-    } catch (_) { /* localStorage cheio ou bloqueado */ }
-    _setModelField(data.supports_discovery, data.models, currentModel);
+    const r = await fetch(`/api/models?provider=${encodeURIComponent(provider)}`);
+    return r.ok ? await r.json() : { models: [] };
   } catch (_) {
-    _setModelField(false, [], currentModel);
+    return { models: [] };
   }
 }
 
+async function _loadModels(provider, currentModel) {
+  const { models } = await _fetchModels(provider);
+  if ((el("a-provider").value || "anthropic") !== provider) return;   // trocou enquanto carregava
+  _setModelField(models, currentModel);
+}
+
 async function _syncProviderFields(provider, currentModel) {
+  // So o Claude Code (Anthropic e DeepSeek) carrega os conectores da conta.
+  el("a-connectors-row").classList.toggle("hidden", !["anthropic", "deepseek"].includes(provider || "anthropic"));
   await _loadModels(provider || "anthropic", currentModel);
 }
 
@@ -2147,6 +2458,7 @@ el("a-provider").addEventListener("change", () => {
 async function editAgent(code) {
   const a = state.agents.find((x) => x.code === code);
   if (!a) return;
+  closeAgentTest();   // edicao e teste nunca ficam abertos juntos
   el("a-code").value = a.code;
   el("a-code").readOnly = true;
   el("a-name").value = a.display_name;
@@ -2154,11 +2466,13 @@ async function editAgent(code) {
   el("a-color").value = a.color || "#6c8bff";
   el("a-provider").value = a.provider || "anthropic";
   el("a-profile").value = a.profile_id != null ? String(a.profile_id) : "";
+  el("a-connectors").checked = a.use_connectors !== false;
   await _syncProviderFields(a.provider || "anthropic", a.model || "");
   showAgentForm();
 }
 
 function showAgentForm() {
+  closeAgentTest();
   el("agent-form").style.display = "flex";
   el("agent-form").classList.remove("hidden");
 }
@@ -2189,6 +2503,11 @@ el("agents-table-body").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-action]");
   if (!btn) return;
   if (btn.dataset.action === "edit") editAgent(btn.dataset.code);
+  else if (btn.dataset.action === "test") {
+    resetAgentForm();
+    const member = projectAgents().some((a) => a.code === btn.dataset.code);
+    openAgentTest(btn.dataset.code, agentDisplayName(btn.dataset.code), member ? state.projectId : null);
+  }
   else deleteAgent(btn.dataset.code);
 });
 
@@ -2206,6 +2525,7 @@ el("agent-form").addEventListener("submit", async (e) => {
       provider: el("a-provider").value || "anthropic",
       transport: null,
       model: _currentModelValue(),
+      use_connectors: el("a-connectors").checked,
       profile_id: profileVal ? parseInt(profileVal) : null,
     }),
   });
@@ -2219,6 +2539,7 @@ let _editingHubProjectId = null;
 
 function renderHubProjectsTable() {
   el("hub-projects-table-body").innerHTML = state.hubProjects
+    .filter((p) => state.projectId == null || p.id === state.projectId)
     .map(
       (p) => `<tr>
         <td>${esc(p.name)}</td><td>${esc(p.description || "")}</td>
@@ -2287,8 +2608,10 @@ el("hub-project-form").addEventListener("submit", async (e) => {
     alert(err.detail || "Não foi possível salvar o projeto.");
     return;
   }
+  const created = _editingHubProjectId == null ? await res.json() : null;
   resetHubProjectForm();
   await loadConfig();
+  if (created) await switchProject(created.id);   // projeto novo ja fica escolhido
 });
 
 // ---------------------------------------------------------- camadas CRUD --
@@ -2441,7 +2764,6 @@ function editAccess(agentCode, projectCode, access) {
   el("acc-project").value = projectCode;
   el("acc-level").value = access;
   el("acc-agent").disabled = true;
-  el("acc-hub-project").disabled = true;
   el("acc-project").disabled = true;
   el("access-form").style.display = "flex";
   el("access-form").classList.remove("hidden");
@@ -2454,7 +2776,6 @@ function showAccessForm() {
 
 function resetAccessForm() {
   el("acc-agent").disabled = false;
-  el("acc-hub-project").disabled = false;
   el("acc-project").disabled = false;
   el("acc-level").value = "rw";
   el("access-form").style.display = "none";
@@ -2462,7 +2783,6 @@ function resetAccessForm() {
 }
 
 el("btn-new-access").addEventListener("click", () => { refreshProjectSelect(); showAccessForm(); });
-el("acc-hub-project").addEventListener("change", refreshLayerSelect);
 el("acc-cancel").addEventListener("click", resetAccessForm);
 
 async function deleteAccess(agentCode, projectCode) {
@@ -2504,11 +2824,15 @@ el("access-form").addEventListener("submit", async (e) => {
 
 // ------------------------------------------------------------------- init --
 
-el("project-select").addEventListener("change", (e) => switchProject(parseInt(e.target.value)));
+for (const id of ["project-select", "config-project-select"]) {
+  el(id).addEventListener("change", (e) => switchProject(parseInt(e.target.value)));
+}
 
 (async function init() {
   connectWs();
   await loadConfig();
+  // Primeiro acesso: Configuracoes comeca pelo nome e cor do usuario.
+  if (!_humanHasProfile()) document.querySelector('.tab-btn[data-tab="tab-human"]').click();
   await loadThreads();
   // Abre a conversa mais recente, ou fica em "novo chat" se nao houver nenhuma.
   const firstId = state.threadOrder[0] ?? null;

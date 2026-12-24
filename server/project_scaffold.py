@@ -109,8 +109,25 @@ def read_current_agent_code(project_dir: Path) -> str | None:
     return _load_json(project_dir / ".agent_hub.json").get("agent_code")
 
 
-def write_agent_identity(project_dir: Path, agent_code: str) -> None:
-    _write_json(project_dir / ".agent_hub.json", {"agent_code": agent_code})
+def write_agent_identity(project_dir: Path, agent_code: str, write_dirs: list[Path] | None = None) -> None:
+    """write_dirs: camadas de Escrita do agente, para os CLIs que recebem as pastas no comando."""
+    data: dict = {"agent_code": agent_code}
+    if write_dirs is not None:
+        data["write_dirs"] = [str(p) for p in write_dirs if p.is_dir()]
+    _write_json(project_dir / ".agent_hub.json", data)
+
+
+def write_agents_md(workspace: Path) -> None:
+    """AGENTS.md: o CLAUDE.md com os arquivos importados (@caminho) ja dentro dele. Codex e Gemini
+    nao carregam arquivos de fora do workspace."""
+    source = workspace / "CLAUDE.md"
+    if not source.is_file():
+        return
+    lines = []
+    for line in source.read_text(encoding="utf-8").splitlines():
+        imported = Path(line[1:]) if line.startswith("@") else None
+        lines.append(imported.read_text(encoding="utf-8") if imported and imported.is_file() else line)
+    (workspace / "AGENTS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_mcp_config(project_dir: Path) -> None:
@@ -264,6 +281,18 @@ def write_workspace_permissions(
     _write_json(settings_file, config)
 
 
+def write_gemini_context(workspace: Path, rw_project_paths: list[Path]) -> None:
+    """Mesma regra do Claude Code para o Gemini CLI: ele so le e edita arquivos no workspace e
+    nas pastas incluidas aqui (as camadas de Escrita). O perfil vem do AGENTS.md."""
+    settings_file = workspace / ".gemini" / "settings.json"
+    config = _load_json(settings_file)
+    context = config.setdefault("context", {})
+    context["fileName"] = "AGENTS.md"
+    context["includeDirectories"] = [str(p) for p in rw_project_paths if p.is_dir()]
+    context["loadMemoryFromIncludeDirectories"] = False
+    _write_json(settings_file, config)
+
+
 def _generate_agent_claude_md(
     display_name: str,
     profile_traits: str | None,
@@ -317,13 +346,14 @@ def scaffold_agent_workspace(
     workspace = AGENTS_DIR / agent_code
     workspace.mkdir(parents=True, exist_ok=True)
 
-    write_agent_identity(workspace, agent_code)
+    rw_paths = [Path(p["path"]) for p in accessible_projects if p["access"] == "rw"]
+    write_agent_identity(workspace, agent_code, rw_paths)
     write_mcp_config(workspace)
     write_hook_config(workspace)
 
-    rw_paths = [Path(p["path"]) for p in accessible_projects if p["access"] == "rw"]
     deny_paths = [Path(p["path"]) for p in accessible_projects if p["access"] == "ro"]
     write_workspace_permissions(workspace, rw_paths, deny_paths)
+    write_gemini_context(workspace, rw_paths)
 
     claude_md = workspace / "CLAUDE.md"
     claude_md.write_text(

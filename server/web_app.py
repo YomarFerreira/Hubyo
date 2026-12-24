@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import random
@@ -25,13 +26,19 @@ from pydantic import BaseModel
 
 from dotenv import load_dotenv
 
+from server import agent_tests
 from server import autonomous_runner
+from server import idle_chat
+from server import live_agents
+from server import model_check
 from server import project_scaffold as scaffold
 from server import repository as repo
 from server import routing
+from server import social
 from server.config import ENV_FILE, load_settings
 from server.db import close_pool, get_pool
-from server.providers import ProviderRegistry
+from server.providers import CLIAdapter, ProviderRegistry
+from server.providers.base import default_model, default_model_env
 from server.providers.claude_cli import read_claude_oauth_token
 
 # Carrega o .env em os.environ antes de qualquer leitura das chaves dos providers.
@@ -80,31 +87,28 @@ PROVIDER_DEFS: dict[str, dict] = {
         "always_enabled": False,
         "needs_key": True,
         "key_env": "DEEPSEEK_API_KEY",
-        "cli_name": "codewhale",
-        "install_cmd": "npm install -g codewhale",
+        "cli_name": "claude",
+        "install_cmd": "npm install -g @anthropic-ai/claude-code",
         "help_key": (
             "Crie sua API Key em "
             "<a href='https://platform.deepseek.com/api_keys' target='_blank'>platform.deepseek.com/api_keys</a> "
             "e cole aqui."
         ),
         "help_cli": (
-            "Caminho para o executável <code>codewhale</code>. "
-            "Deixe em branco para usar o <code>codewhale</code> do PATH. "
-            "Exemplo: <code>C:\\Users\\SeuNome\\AppData\\Roaming\\npm\\codewhale.cmd</code>"
+            "Os agentes DeepSeek trabalham pelo Claude Code. Deixe em branco para usar o "
+            "<code>claude</code> do PATH, ou informe o caminho completo dele."
         ),
-        "help_install":   "npm install -g codewhale",
-        "help_update":    "npm update -g codewhale",
-        "help_uninstall": "npm uninstall -g codewhale",
+        "help_install":   "npm install -g @anthropic-ai/claude-code",
+        "help_update":    "npm update -g @anthropic-ai/claude-code",
+        "help_uninstall": "npm uninstall -g @anthropic-ai/claude-code",
         "help_terminal": [
-            "<strong>Passo 1 — Instale o Codewhale CLI</strong>: clique em <em>⬇ Instalar</em> "
-            "abaixo ou execute <code>npm install -g codewhale</code> no terminal. "
-            "Codewhale é o antigo <em>deepseek-tui</em> — agente de código headless com suporte "
-            "nativo ao DeepSeek (leitura/edição de arquivos, execução de comandos, MCP).",
+            "<strong>Passo 1 — Tenha o Claude Code instalado</strong>: os agentes DeepSeek usam o "
+            "mesmo programa, só que ligado à sua conta DeepSeek.",
             "<strong>Passo 2 — Crie a API Key</strong>: acesse "
             "<a href='https://platform.deepseek.com/api_keys' target='_blank'>platform.deepseek.com/api_keys</a>, "
             "gere uma chave e cole no campo <em>API Key</em> acima.",
-            "<strong>Passo 3 — Escolha o modelo</strong>: <code>deepseek-v4-flash</code> para uso geral "
-            "ou <code>deepseek-v4-pro</code> para tarefas mais complexas.",
+            "<strong>Passo 3 — Escolha o modelo</strong>: no campo <em>Modelo padrão</em> "
+            "ou no cadastro de cada agente.",
             "<strong>Passo 4 — Salve e teste</strong>: clique em <em>Salvar</em> e depois em "
             "<em>Testar conexão</em>.",
         ],
@@ -117,9 +121,8 @@ PROVIDER_DEFS: dict[str, dict] = {
         "cli_name": "gemini",
         "install_cmd": "npm install -g @google/gemini-cli",
         "help_key": (
-            "Crie sua API Key gratuita em aistudio.google.com → Get API Key. "
-            "Com Transport=API, o hub usa a REST API do Gemini com esta chave diretamente — sem CLI. "
-            "Com Transport=CLI, a chave é opcional se você já autenticou via `gemini auth`."
+            "Crie sua API Key em <a href='https://aistudio.google.com/apikey' target='_blank'>aistudio.google.com</a> "
+            "→ Get API Key e cole aqui."
         ),
         "help_cli": (
             "Caminho completo para o executável `gemini` do Gemini CLI. "
@@ -131,9 +134,8 @@ PROVIDER_DEFS: dict[str, dict] = {
         "help_uninstall": "npm uninstall -g @google/gemini-cli",
         "help_terminal": [
             "Instale o Gemini CLI: <code>npm install -g @google/gemini-cli</code>",
-            "Autentique no terminal: <code>gemini auth</code> — o navegador abrirá para login com sua conta Google.",
-            "Opcionalmente, cole uma API Key do AI Studio (aistudio.google.com → Get API Key) acima para usar via Transport=API.",
-            "Para Transport=CLI: as credenciais do `gemini auth` já são suficientes — a API Key é opcional.",
+            "Crie uma API Key no AI Studio e cole no campo <em>API Key</em>.",
+            "Escolha um <em>Modelo padrão</em>.",
             "Clique em <em>Testar conexão</em> para confirmar.",
         ],
     },
@@ -145,11 +147,8 @@ PROVIDER_DEFS: dict[str, dict] = {
         "cli_name": "codex",
         "install_cmd": "npm install -g @openai/codex",
         "help_key": (
-            "Crie sua API Key em platform.openai.com/api-keys. A chave começa com `sk-`. "
-            "⚠️ LIMITAÇÃO WINDOWS: o CLI `codex` pode falhar com erro EPERM no Windows por "
-            "restrições de permissão ao criar processos filhos. Se isso ocorrer, execute o "
-            "dashboard como Administrador (clique direito → Executar como administrador) "
-            "ou use o Anthropic/DeepSeek como provider por enquanto."
+            "Só é usada se o Codex não estiver logado na sua conta ChatGPT. "
+            "Crie em platform.openai.com/api-keys; a chave começa com `sk-`."
         ),
         "help_cli": (
             "Caminho completo para o executável `codex` do OpenAI Codex CLI. "
@@ -187,14 +186,6 @@ def _write_env_key(key: str, value: str) -> None:
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.environ[key] = value
 
-# Cache em memória — modelos não mudam durante a vida do servidor.
-
-_FALLBACK_MODELS = [
-    {"id": "claude-haiku-4-5-20251001", "display_name": "Claude Haiku 4 — rápido, menos tokens"},
-    {"id": "claude-sonnet-4-6",         "display_name": "Claude Sonnet 4 — equilibrado (padrão)"},
-    {"id": "claude-opus-4-7",           "display_name": "Claude Opus 4 — mais capaz, mais tokens"},
-]
-
 # Alias usado em api_list_providers (le ~/.claude/.credentials.json).
 _read_claude_oauth_token = read_claude_oauth_token
 
@@ -228,9 +219,6 @@ async def _dispatch_clarify(
 # Chance de um agente falar por cima do anterior numa rodada para todos.
 BARGE_IN_CHANCE = 0.05
 
-# Termos (sem @) que, no inicio da mensagem, enderecam todos os agentes.
-NATURAL_BROADCAST_TERMS = ("pessoal", "todos", "gente", "galera", "turma")
-
 # Mensagens que comecam com estes prefixos viram diretrizes em
 # templates/conversation_learnings_and_guidelines.md.
 LEARNING_TRIGGER_PREFIXES = (
@@ -258,18 +246,8 @@ def _mentioned_agents(content: str, agents: list[dict]) -> list[dict]:
     """Retorna os agentes explicitamente mencionados com @Nome em QUALQUER posicao da mensagem.
 
     Qualquer @Nome (no inicio, meio ou fim) conta como destinatario.
-    '@todos' ou termos naturais de broadcast no inicio endereçam todos.
+    '@todos' endereça todos.
     Retorna lista vazia se nao houver mencao explicita — o chamador decide o fallback."""
-    body = content.lstrip()
-    body_lower = body.lower()
-
-    # Termos naturais de broadcast no inicio (ex: "pessoal, olha isso")
-    for term in NATURAL_BROADCAST_TERMS:
-        if body_lower.startswith(term):
-            after = body_lower[len(term):]
-            if not after or not after[0].isalpha():
-                return list(agents)
-
     # @todos em qualquer posicao
     if re.search(rf'{re.escape(ALL_AGENTS_TOKEN)}(?![a-zA-ZÀ-ÿ0-9_])', content, re.IGNORECASE):
         return list(agents)
@@ -429,6 +407,11 @@ async def lifespan(app: FastAPI):
 
     await _check_startup(pool)
 
+    try:
+        await repo.ensure_performance_schema(pool)
+    except Exception as exc:
+        print(f"[startup] aviso: metricas de desempenho indisponiveis (rode db/migrate.py): {exc!r}", flush=True)
+
     # Locks de dispatch de uma execucao anterior do servidor sao sempre obsoletos.
     try:
         result = await pool.fetch("DELETE FROM agent_hub.dispatch_locks RETURNING agent_id")
@@ -442,19 +425,25 @@ async def lifespan(app: FastAPI):
 
     watchdog_task = asyncio.create_task(_notify_watchdog(app, pool, settings))
     heartbeat_task = asyncio.create_task(_active_sessions_heartbeat(pool))
+    background = [watchdog_task, heartbeat_task, asyncio.create_task(live_agents.reaper())]
+    if settings.autonomous_mode:
+        background.append(asyncio.create_task(
+            idle_chat.loop(pool, manager.broadcast, lambda: bool(manager.active))))
 
     yield
 
-    heartbeat_task.cancel()
-    watchdog_task.cancel()
+    for task in background:
+        task.cancel()
     try:
-        await asyncio.gather(heartbeat_task, watchdog_task, return_exceptions=True)
+        await asyncio.gather(*background, return_exceptions=True)
     except asyncio.CancelledError:
         pass
+    await asyncio.to_thread(live_agents.close_all)
     await close_pool()
 
 
 app = FastAPI(title="Hubyo - Hub of agents for You", lifespan=lifespan)
+app.include_router(agent_tests.router)
 
 
 @app.middleware("http")
@@ -488,6 +477,15 @@ async def _no_stale_frontend(request, call_next):
     if path == "/" or path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+@app.get("/api/page-version")
+async def api_page_version():
+    """Muda quando algum arquivo da pagina muda: a pagina aberta compara e avisa que ficou velha."""
+    def digest() -> str:
+        files = sorted(f for f in STATIC_DIR.rglob("*") if f.is_file())
+        return hashlib.sha256(b"".join(f.name.encode() + f.read_bytes() for f in files)).hexdigest()[:16]
+    return {"version": await asyncio.to_thread(digest)}
 
 
 @app.get("/")
@@ -551,6 +549,7 @@ class AgentIn(BaseModel):
     model: str | None = None
     provider: str = "anthropic"
     cli_path: str | None = None
+    use_connectors: bool | None = None   # None = mantem como esta
     transport: str | None = None  # 'cli' | 'api' | 'sdk' | 'mcp' | None = provider default
 
 
@@ -560,8 +559,9 @@ def _normalize_agent_transport(provider: str, transport: str | None) -> str | No
     return transport
 
 
-# Cache keyed by "provider:transport" — cleared on server restart.
-_models_cache: dict[str, dict] = {}
+# "provider:transport" -> (quando, lista). Falha nao fica guardada; a lista se renova sozinha.
+_models_cache: dict[str, tuple[float, dict]] = {}
+_MODELS_TTL_SECONDS = 600
 
 
 @app.get("/api/models")
@@ -575,8 +575,9 @@ async def api_list_models(provider: str = "anthropic", transport: str | None = N
             pass
 
     cache_key = f"{provider}:{transport or ''}"
-    if cache_key in _models_cache:
-        return _models_cache[cache_key]
+    cached = _models_cache.get(cache_key)
+    if cached and time.monotonic() - cached[0] < _MODELS_TTL_SECONDS:
+        return _with_status(provider, cached[1])
 
     try:
         adapter = ProviderRegistry.get(provider, transport_enum)
@@ -586,11 +587,35 @@ async def api_list_models(provider: str = "anthropic", transport: str | None = N
             "models": [{"id": m.id, "display_name": m.display_name} for m in models],
         }
     except Exception as exc:
-        print(f"[models] falha ao buscar modelos para '{provider}:{transport}': {exc} — usando fallback")
-        result = {"supports_discovery": False, "models": _FALLBACK_MODELS}
+        print(f"[models] falha ao buscar modelos para '{provider}:{transport}': {exc}")
+        result = {"supports_discovery": False, "models": []}
 
-    _models_cache[cache_key] = result
-    return result
+    if result["models"]:
+        _models_cache[cache_key] = (time.monotonic(), result)
+    return _with_status(provider, result)
+
+
+def _with_status(provider: str, listed: dict) -> dict:
+    """Junta a cada modelo o resultado da ultima verificacao, se houve."""
+    results = model_check.status(provider)["results"]
+    return {**listed, "models": [{**m, **results.get(m["id"], {})} for m in listed["models"]]}
+
+
+@app.get("/api/providers/{provider}/check-models")
+async def api_models_check_status(provider: str):
+    return model_check.status(provider)
+
+
+@app.post("/api/providers/{provider}/check-models")
+async def api_check_models(provider: str, auto: bool = False):
+    """Pergunta algo curto a cada modelo da lista. auto: chamado pelo Testar conexao, que so
+    segue quando a verificacao e barata."""
+    if provider not in PROVIDER_DEFS:
+        raise HTTPException(status_code=404, detail="Provedor desconhecido")
+    models = [m["id"] for m in (await api_list_models(provider))["models"]]
+    if auto and not model_check.runs_by_itself(provider, len(models)):
+        return {**model_check.status(provider), "skipped": True}
+    return model_check.start(await get_pool(), provider, models)
 
 
 # ----------------------------------------------------------------- providers --
@@ -608,10 +633,14 @@ async def api_list_providers():
             has_key = auth.get("has_key")
             auth_method = auth.get("auth_method")
             cli_n = type(adapter).cli_name()
+            unset_label = adapter.unset_model_label
+            uses_cli = isinstance(adapter, CLIAdapter)
         except KeyError:
             has_key = None
             auth_method = None
             cli_n = defs.get("cli_name")
+            unset_label = ""
+            uses_cli = True
         # Adapters que nao implementam auth_status() retornam {} -> has_key None.
         # Fallback: verifica a env var diretamente.
         if has_key is None:
@@ -620,7 +649,7 @@ async def api_list_providers():
             agy_default = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
             cli_installed = bool(shutil.which("agy") or agy_default.exists())
         else:
-            cli_installed = bool(shutil.which(cli_n)) if cli_n else False
+            cli_installed = bool(shutil.which(db.get("cli_path") or cli_n)) if cli_n else False
         result.append({
             "provider": prov,
             "label": defs["label"],
@@ -629,6 +658,10 @@ async def api_list_providers():
             "key_env": defs["key_env"],
             "enabled": db.get("enabled", defs["always_enabled"]),
             "has_key": has_key,
+            "cli_path": db.get("cli_path"),
+            "uses_cli": uses_cli,   # False: fala direto com a API, sem programa instalado
+            "default_model": default_model(prov) or "",
+            "unset_model_label": unset_label,
             "auth_method": auth_method,
             "cli_name": defs["cli_name"],
             "cli_installed": cli_installed,
@@ -648,6 +681,7 @@ class ProviderConfigIn(BaseModel):
     enabled: bool = True
     api_key: str = ""
     cli_path: str = ""
+    default_model: str | None = None
 
 
 @app.post("/api/providers/{provider}")
@@ -656,10 +690,48 @@ async def api_save_provider(provider: str, body: ProviderConfigIn):
         raise HTTPException(status_code=404, detail="Provider desconhecido")
     defs = PROVIDER_DEFS[provider]
     pool = await get_pool()
+    if body.default_model is not None:
+        _write_env_key(default_model_env(provider), _valid_model(body.default_model))
     if defs["key_env"] and body.api_key.strip() and not set(body.api_key.strip()) <= {"•"}:
         _write_env_key(defs["key_env"], body.api_key.strip())
+        model_check.forget(provider)
     await repo.upsert_provider_config(pool, provider, body.enabled, body.cli_path.strip() or None)
+    for key in [k for k in _models_cache if k.startswith(f"{provider}:")]:
+        del _models_cache[key]   # chave nova pode dar acesso a outros modelos
     return {"ok": True}
+
+
+def _valid_model(model: str) -> str:
+    """O nome vai na linha de comando: so aceita caracteres de nome de modelo."""
+    model = model.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]{0,100}", model):
+        raise HTTPException(status_code=400, detail="Nome de modelo inválido")
+    return model
+
+
+class DistributorIn(BaseModel):
+    provider: str
+    model: str = ""
+
+
+@app.get("/api/distributor")
+async def api_get_distributor():
+    current = autonomous_runner.distributor()
+    return {"provider": current["provider"], "model": current["model"]} if current else {"provider": "", "model": None}
+
+
+@app.post("/api/distributor")
+async def api_save_distributor(body: DistributorIn):
+    """Salva a escolha no .env e testa com uma mensagem de exemplo."""
+    if body.provider and body.provider not in PROVIDER_DEFS:
+        raise HTTPException(status_code=404, detail="Provedor desconhecido")
+    model = _valid_model(body.model)
+    _write_env_key("DISTRIBUTOR_PROVIDER", body.provider)
+    _write_env_key("DISTRIBUTOR_MODEL", model)
+    judge = autonomous_runner.distributor()
+    if judge is None:
+        return {"ok": True, "seconds": None, "problem": None}
+    return await autonomous_runner.test_distributor(await get_pool(), judge)
 
 
 @app.post("/api/providers/{provider}/install")
@@ -679,14 +751,37 @@ async def api_install_provider(provider: str):
         return {"ok": False, "output": str(exc)}
 
 
+_ANSWER_FIX = {
+    "openai": "Em Provedores de IA, escolha outro Modelo padrão no cartão da OpenAI e teste de novo.",
+    "deepseek": "Confira o saldo da conta em platform.deepseek.com. Isso não se ajusta pelo Hubyo.",
+}
+
+
 @app.post("/api/providers/{provider}/test")
 async def api_test_provider(provider: str):
     if provider not in PROVIDER_DEFS:
         raise HTTPException(status_code=404, detail="Provider desconhecido")
     try:
         adapter = ProviderRegistry.get(provider)
-        result = await asyncio.to_thread(adapter.test_connection)
-        return result.to_dict()
+        pool = await get_pool()
+        cli_path = next((r["cli_path"] for r in await repo.list_provider_configs(pool)
+                         if r["provider"] == provider), None)
+        result = (await asyncio.to_thread(adapter.test_connection, cli_path)).to_dict()
+        # Login ou chave valida nao garante resposta (sem credito, modelo recusado): pergunta algo.
+        access = {"name": "Acesso", "ok": result["ok"], "detail": result["message"].replace("✓", "").strip()}
+        if not result["ok"]:
+            answer = {"name": "Resposta da IA", "ok": None, "detail": "não testada, porque o acesso falhou"}
+        else:
+            reply = await autonomous_runner.test_provider_answer(pool, provider)
+            result["model_used"] = default_model(provider) or (
+                result["model_used"] if model_check._uses_api(provider) else None)
+            seconds = str(reply["seconds"]).replace(".", ",")
+            answer = {"name": "Resposta da IA", "ok": reply["ok"],
+                      "detail": f"respondeu em {seconds} s" if reply["ok"] else reply["problem"]}
+            if not reply["ok"]:
+                result.update(ok=False, error_code="NO_ANSWER", suggestion=_ANSWER_FIX.get(provider),
+                              message=f"O acesso está certo, mas a IA não respondeu: {reply['problem']}")
+        return {**result, "checks": [access, answer]}
     except Exception as exc:
         from server.providers.base import DiagnosticResult
         return DiagnosticResult(
@@ -694,6 +789,13 @@ async def api_test_provider(provider: str):
             message=f"Erro interno ao testar: {exc!r}",
             error_code="INTERNAL_ERROR",
         ).to_dict()
+
+
+@app.get("/api/performance")
+async def api_performance(days: int = 7):
+    """Tempo de resposta por agente (mediana), com o agente ja aberto e abrindo do zero."""
+    return {"days": days, "open_now": live_agents.count(),
+            "agents": await repo.performance(await get_pool(), max(1, min(days, 90)))}
 
 
 @app.get("/api/agents")
@@ -708,6 +810,7 @@ async def api_upsert_agent(body: AgentIn):
     result = await repo.upsert_agent(
         pool, body.code, body.display_name, body.description, body.color,
         body.profile_id, body.model, body.provider, body.cli_path, normalized_transport,
+        body.use_connectors,
     )
     asyncio.create_task(_refresh_agent_workspace(pool, body.code))
     return result
@@ -989,6 +1092,7 @@ async def api_health():
 async def api_delete_thread(thread_id: int):
     try:
         await repo.delete_thread(await get_pool(), thread_id)
+        live_agents.drop_thread(thread_id)
     except repo.NotFoundError as exc:
         _handle_not_found(exc)
     return {"ok": True}
@@ -1066,10 +1170,9 @@ async def api_human_message(body: HumanMessageIn):
     # So participam os agentes do projeto da conversa.
     agents, projects_by_code = await _project_agents(pool, agents, thread.get("hub_project_id"))
 
-    # @mencao > nome > interlocutor atual > assunto > coordenador (server/routing.py).
-    recipients, route = routing.pick_recipients(
-        content, agents, projects_by_code, history, _mentioned_agents,
-    )
+    idle_chat.human_spoke(thread_id)
+
+    recipients, route = routing.direct_recipients(content, agents, _mentioned_agents)
 
     # Resposta a uma mensagem: vai para o autor dela, a menos que o humano tenha
     # marcado ou chamado alguem pelo nome.
@@ -1092,19 +1195,34 @@ async def api_human_message(body: HumanMessageIn):
             if author_agent and route not in ("mention", "name"):
                 recipients, route = [author_agent], "reply"
 
-    # Pedido direto (@, nome ou resposta a uma mensagem).
-    explicit = route in ("mention", "name", "reply")
-    print(f"[route] thread={thread_id} regra={route} → {[a['code'] for a in recipients]}", flush=True)
+    # Pedido direto (@, nome ou resposta a uma mensagem) x mensagem aberta ao grupo.
+    explicit = route != "open"
+    reserves: list[dict] = []
+    talking_to: dict | None = None
+    moods: dict[str, str] = {}
+    if not explicit and agents:
+        talking_to = routing.interlocutor(agents, history)
+        busy = social.busy_elsewhere(autonomous_runner._active_sessions, thread_id)
+        moods = {a["code"]: social.mood_of(a["code"], a["code"] in busy) for a in agents}
+        recipients, reserves = social.draw(
+            agents, moods, first=talking_to, spoke=routing.recent_speakers(history))
+    print(f"[route] thread={thread_id} regra={route} → {[a['code'] for a in recipients]} "
+          f"reservas={[a['code'] for a in reserves]}", flush=True)
 
-    # all_targets alimenta o "→ Nome" no cabecalho da mensagem.
-    await repo.post_message(
+    # all_targets alimenta o "→ Nome" no cabecalho: so quando o humano chamou alguem.
+    if explicit:
+        addressing: dict = {"all_targets": [a["code"] for a in recipients]}
+    else:
+        addressing = {"interlocutor": talking_to["code"]} if talking_to else {}
+    posted = await repo.post_message(
         pool, thread_id=thread_id, sender_type="human", msg_type="note",
         content=content, notify_target=False,
-        metadata={"all_targets": [a["code"] for a in recipients], "route": route,
-                  **({"reply_to": reply_to} if reply_to else {})},
+        metadata={**addressing, "route": route, **({"reply_to": reply_to} if reply_to else {})},
     )
 
-    async def _dispatch_trigger(delay: float, agent: dict, floor: dict | None = None) -> None:
+    async def _dispatch_trigger(
+        delay: float, agent: dict, floor: dict | None = None, note: dict | None = None,
+    ) -> None:
         await asyncio.sleep(delay)
         # explicit_mention=True quando o humano chamou o agente direto (@ ou pelo nome).
         meta: dict = {"hidden_duplicate": True}
@@ -1112,6 +1230,8 @@ async def api_human_message(body: HumanMessageIn):
             meta["explicit_mention"] = True
         if floor:
             meta["floor"] = floor
+        if note:
+            meta["social"] = note
         await repo.post_message(
             pool, thread_id=thread_id, sender_type="human", msg_type="note",
             content=content, target_agent_code=agent["code"], notify_target=True,
@@ -1122,23 +1242,97 @@ async def api_human_message(body: HumanMessageIn):
     delay_range = (0.2, 0.8)
     tasks = _pending_dispatch_tasks.setdefault(thread_id, [])
 
-    if len(recipients) > 1:
-        # Rodada: um de cada vez, por relevancia ao assunto.
-        ordered = routing.order_by_relevance(content, recipients, projects_by_code)
+    async def _since_posted(sender_type: str) -> bool:
+        """Alguem desse tipo ja escreveu (de forma visivel) depois da mensagem do humano?"""
+        return await pool.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = $1 AND id > $2 AND sender_type = $3 "
+            "AND content NOT LIKE '[execucao automatica]%' "
+            "AND NOT COALESCE((metadata->>'hidden_duplicate')::boolean, FALSE))",
+            thread_id, posted["id"], sender_type,
+        )
 
-        async def _round() -> None:
-            total = len(ordered)
-            for pos, agent in enumerate(ordered, start=1):
-                await _dispatch_trigger(random.uniform(*delay_range), agent,
-                                        floor={"position": pos, "total": total})
-                # Com BARGE_IN_CHANCE o proximo comeca sem esperar.
-                if pos < total and random.random() >= BARGE_IN_CHANCE:
-                    await autonomous_runner.wait_turn_finished(agent["code"], thread_id)
+    async def _open_round() -> None:
+        """Os sorteados leem um de cada vez. Quem passa pode indicar o colega responsavel, que
+        vira o proximo; se ninguem responder, as reservas sao chamadas. Se o humano falou com o
+        grupo todo, os demais tambem entram; isso e avaliado enquanto o primeiro ja le."""
+        everyone = False
+        talk = [(m.get("sender_agent_name") or m.get("sender_agent_code") or "Chefe", m.get("content") or "")
+                for m in history if not routing._meta(m).get("hidden_duplicate")
+                and not (m.get("content") or "").startswith("[execucao automatica]")]
+        check = asyncio.create_task(
+            autonomous_runner.speaks_to_everyone(pool, recipients[0], content, talk)) if len(agents) > 1 else None
+        queue, waiting = list(recipients), list(reserves)
+        called: list[dict] = []
+        handed_by: dict[str, str] = {}
+        while True:
+            answered = await _since_posted("agent")
+            if not queue and (answered or not waiting):
+                return
+            agent = queue.pop(0) if queue else waiting.pop(0)
+            called.append(agent)
+            code = agent["code"]
+            await _dispatch_trigger(random.uniform(*delay_range), agent, note={
+                "kind": "open", "mood": moods[code],
+                "likely": talking_to is not None and code == talking_to["code"],
+                "handed_by": handed_by.get(code),
+                "everyone": everyone,
+                "silence": not answered and not queue and not waiting,
+            } if len(agents) > 1 else None)
+            # Com BARGE_IN_CHANCE o proximo comeca sem esperar.
+            if not queue or random.random() >= BARGE_IN_CHANCE:
+                await autonomous_runner.wait_turn_finished(code, thread_id)
+            # Mensagem nova do humano abre outra rodada: esta perde o sentido.
+            if await _since_posted("human"):
+                return
+            if check and not everyone and (queue or waiting) and await check:
+                everyone = True
+                coming = social.who_shows_up(waiting, moods)
+                queue += coming
+                waiting = [a for a in waiting if a not in coming]
+                print(f"[route] thread={thread_id} falou com todos → {[a['code'] for a in queue]}", flush=True)
+            for reader in called:
+                named = (autonomous_runner.take_handoff(reader["code"], thread_id) or "").lstrip("@").casefold()
+                target = next((a for a in queue + waiting
+                               if named in (a["code"].casefold(), a["display_name"].casefold())), None)
+                if target:
+                    queue = [target] + [a for a in queue if a is not target]
+                    waiting = [a for a in waiting if a is not target]
+                    handed_by[target["code"]] = reader["display_name"]
 
-        tasks.append(asyncio.create_task(_round()))
-    else:
-        for agent in recipients:
-            tasks.append(asyncio.create_task(_dispatch_trigger(random.uniform(*delay_range), agent)))
+    async def _group_round() -> None:
+        """Varios chamados diretamente: um de cada vez, em ordem aleatoria."""
+        ordered = random.sample(recipients, len(recipients))
+        total = len(ordered)
+        for pos, agent in enumerate(ordered, start=1):
+            await _dispatch_trigger(random.uniform(*delay_range), agent,
+                                    floor={"position": pos, "total": total})
+            # Com BARGE_IN_CHANCE o proximo comeca sem esperar.
+            if pos < total and random.random() >= BARGE_IN_CHANCE:
+                await autonomous_runner.wait_turn_finished(agent["code"], thread_id)
+
+    # Quem esta trabalhando nesta conversa ouve a mensagem na hora: pode ser um pedido de parada.
+    working = [a for a in (recipients if explicit else agents)
+               if f"{a['code']}:{thread_id}" in autonomous_runner._active_sessions]
+    tasks[:] = [t for t in tasks if not t.done()]
+    earlier = list(tasks)
+
+    async def _start() -> None:
+        if working and await autonomous_runner.asks_to_stop(pool, working[0], content):
+            for task in earlier:
+                task.cancel()
+            idle_chat.mute(thread_id)
+            await autonomous_runner.stop_sessions([a["code"] for a in working], thread_id)
+            for agent in working if explicit else working[:1]:
+                await _dispatch_trigger(random.uniform(*delay_range), agent, note={"kind": "stopped"})
+        elif moods:
+            await _open_round()
+        elif len(recipients) > 1:
+            await _group_round()
+        else:
+            for agent in recipients:
+                await _dispatch_trigger(random.uniform(*delay_range), agent)
+
+    tasks.append(asyncio.create_task(_start()))
 
     return {"thread_id": thread_id}
 
@@ -1150,6 +1344,7 @@ class StopDispatchIn(BaseModel):
 @app.post("/api/stop-dispatch")
 async def api_stop_dispatch(body: StopDispatchIn):
     tid = body.thread_id
+    idle_chat.mute(tid)
     cancelled = 0
     if tid is not None:
         for task in _pending_dispatch_tasks.pop(tid, []):
@@ -1197,6 +1392,7 @@ async def api_delete_messages(thread_id: int, body: DeleteMessagesIn):
         raise HTTPException(status_code=400, detail="message_ids não pode ser vazio")
     pool = await get_pool()
     deleted = await repo.delete_messages(pool, thread_id, body.message_ids)
+    live_agents.drop_thread(thread_id)   # quem esta aberto ainda lembraria delas
     await manager.broadcast({
         "event": "messages_deleted",
         "thread_id": thread_id,

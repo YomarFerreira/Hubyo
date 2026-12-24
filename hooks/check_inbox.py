@@ -7,6 +7,7 @@ Registrado em .claude/settings.json de cada projeto (ver scripts/init_project.py
 Nunca deve travar o prompt do humano: qualquer erro aqui e engolido silenciosamente.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -40,6 +41,8 @@ def _format_inbox(messages: list[dict]) -> str:
 
 
 def main() -> None:
+    if os.environ.get("AGENT_HUB_TURN_FILE"):
+        return   # agente aberto pelo hub: as mensagens novas ja vao no prompt
     try:
         raw_stdin = sys.stdin.read()
         hook_input = json.loads(raw_stdin) if raw_stdin.strip() else {}

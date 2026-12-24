@@ -100,11 +100,12 @@ async def upsert_agent(
     provider: str = "anthropic",
     cli_path: str | None = None,
     transport: str | None = None,
+    use_connectors: bool | None = None,
 ) -> dict[str, Any]:
     row = await pool.fetchrow(
         """
-        INSERT INTO agents (code, display_name, description, color, profile_id, model, provider, cli_path, transport)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        INSERT INTO agents (code, display_name, description, color, profile_id, model, provider, cli_path, transport, use_connectors)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce($10, TRUE))
         ON CONFLICT (code) DO UPDATE
             SET display_name = EXCLUDED.display_name,
                 description = EXCLUDED.description,
@@ -114,13 +115,82 @@ async def upsert_agent(
                 provider = EXCLUDED.provider,
                 cli_path = EXCLUDED.cli_path,
                 transport = EXCLUDED.transport,
+                use_connectors = coalesce($10, agents.use_connectors),
                 updated_at = now()
         RETURNING *
         """,
         code, display_name, description, color, profile_id, model or None,
-        provider or "anthropic", cli_path or None, transport or None,
+        provider or "anthropic", cli_path or None, transport or None, use_connectors,
     )
     return _row(row)
+
+
+# Igual ao fim de db/schema.sql; aplicado ao iniciar para nao exigir a migracao manual.
+_PERFORMANCE_SCHEMA = """
+ALTER TABLE agent_hub.agents ADD COLUMN IF NOT EXISTS use_connectors BOOLEAN NOT NULL DEFAULT TRUE;
+
+CREATE TABLE IF NOT EXISTS agent_hub.run_metrics (
+    id          BIGSERIAL PRIMARY KEY,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    agent_id    INTEGER NOT NULL REFERENCES agent_hub.agents(id) ON DELETE CASCADE,
+    thread_id   INTEGER NOT NULL,
+    provider    TEXT NOT NULL,
+    model       TEXT,
+    warm        BOOLEAN NOT NULL,
+    reply_s     REAL,
+    ready_s     REAL,
+    post_s      REAL,
+    tools_s     REAL NOT NULL,
+    tool_calls  INTEGER NOT NULL,
+    total_s     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_metrics_created_idx ON agent_hub.run_metrics (created_at);
+"""
+
+
+async def ensure_performance_schema(pool: asyncpg.Pool) -> None:
+    if await pool.fetchval("SELECT to_regclass('agent_hub.run_metrics')") is None:
+        await pool.execute(_PERFORMANCE_SCHEMA)
+
+
+async def performance(pool: asyncpg.Pool, days: int) -> list[dict[str, Any]]:
+    rows = await pool.fetch(
+        """SELECT a.code, a.display_name, count(*) AS runs, count(*) FILTER (WHERE m.warm) AS warm_runs,
+                  percentile_cont(0.5) WITHIN GROUP (ORDER BY m.reply_s) FILTER (WHERE m.warm) AS warm_reply_s,
+                  percentile_cont(0.5) WITHIN GROUP (ORDER BY m.reply_s) FILTER (WHERE NOT m.warm) AS cold_reply_s,
+                  percentile_cont(0.5) WITHIN GROUP (ORDER BY m.total_s) AS total_s,
+                  sum(m.tools_s) / nullif(sum(m.total_s), 0) AS tools_share
+           FROM agent_hub.run_metrics m JOIN agents a ON a.id = m.agent_id
+           WHERE m.created_at > now() - make_interval(days => $1)
+           GROUP BY a.code, a.display_name ORDER BY a.display_name""", days)
+    return _rows(rows)
+
+
+async def set_stop_strength(pool: asyncpg.Pool, code: str, value: int) -> None:
+    result = await pool.execute("UPDATE agents SET stop_strength = $2 WHERE code = $1", code, value)
+    if result == "UPDATE 0":
+        raise NotFoundError(f"Agente '{code}' nao cadastrado")
+
+
+async def list_area_cases(pool: asyncpg.Pool, hub_project_id: int) -> list[dict[str, Any]]:
+    """Mensagens de teste do projeto e o agente responsavel por cada uma."""
+    rows = await pool.fetch(
+        """SELECT c.text, a.code AS owner FROM area_test_cases c JOIN agents a ON a.id = c.agent_id
+           WHERE c.hub_project_id = $1 ORDER BY c.id""",
+        hub_project_id,
+    )
+    return _rows(rows)
+
+
+async def save_area_cases(pool: asyncpg.Pool, hub_project_id: int, cases: list[dict[str, Any]]) -> None:
+    """Substitui as mensagens de teste do projeto."""
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("DELETE FROM area_test_cases WHERE hub_project_id = $1", hub_project_id)
+        await conn.executemany(
+            "INSERT INTO area_test_cases (hub_project_id, agent_id, text) "
+            "SELECT $1, id, $3 FROM agents WHERE code = $2",
+            [(hub_project_id, c["owner"], c["text"]) for c in cases],
+        )
 
 
 async def delete_agent(pool: asyncpg.Pool, code: str) -> None:
@@ -235,12 +305,14 @@ async def drop_empty_hub_projects(pool: asyncpg.Pool) -> None:
 async def project_members(pool: asyncpg.Pool, hub_project_id: int) -> list[dict[str, Any]]:
     """Agentes com vinculo a alguma camada do projeto (quem participa das conversas dele)."""
     rows = await pool.fetch(
-        """SELECT DISTINCT a.code, a.display_name,
-                  bool_or(ap.access = 'rw') OVER (PARTITION BY a.id) AS writes
+        """SELECT a.code, a.display_name, a.description, pr.name AS profile_name,
+                  bool_or(ap.access = 'rw') AS writes
            FROM agent_project_access ap
            JOIN agents a ON a.id = ap.agent_id
            JOIN projects p ON p.id = ap.project_id
+           LEFT JOIN profiles pr ON pr.id = a.profile_id
            WHERE p.hub_project_id = $1 AND a.is_active
+           GROUP BY a.id, pr.name
            ORDER BY a.display_name""",
         hub_project_id,
     )
